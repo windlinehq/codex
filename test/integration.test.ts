@@ -669,6 +669,20 @@ describe("windline-codex app-server integration", () => {
     expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
   });
 
+  it("emits native tool events for Codex clock sleep items", async () => {
+    const harness = await start({ scenario: { turns: [{ sleep: true }] } });
+    const events: Array<Record<string, unknown>> = [];
+    const result = await harness.call("run", runRequest(), {
+      onEvent: (event: Record<string, unknown>) => events.push(event),
+    });
+
+    expect(result.reason).toBe("stop");
+    expect(events.filter((event) => event.type === "tool_call_start" || event.type === "tool_call_end")).toMatchObject([
+      { type: "tool_call_start", callId: "sleep-fixture-turn-1", name: "clock/sleep", mediation: "native" },
+      { type: "tool_call_end", callId: "sleep-fixture-turn-1", name: "clock/sleep", mediation: "native" },
+    ]);
+  });
+
   it("does not invoke dynamic tools for a request from another turn", async () => {
     const harness = await start({
       scenario: { turns: [{ toolCall: { callId: "wrong-turn-call", name: "lookup", turnId: "old-turn" } }] },

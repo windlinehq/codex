@@ -151,6 +151,12 @@ async function emitTurn(threadId, turnId, turnScenario) {
     record("server-result", { kind: "tool", result });
   }
 
+  if (turnScenario.sleep) {
+    const item = { type: "sleep", id: `sleep-${turnId}`, durationMs: turnScenario.sleepDurationMs ?? 1_000 };
+    notification("item/started", { threadId, turnId, item, startedAtMs: 1 });
+    notification("item/completed", { threadId, turnId, item: { ...item, startedAtMs: 1, completedAtMs: 2 }, completedAtMs: 2 });
+  }
+
   for (const [index, delta] of (turnScenario.reasoningDeltas ?? []).entries()) {
     notification("item/reasoning/summaryTextDelta", {
       threadId,

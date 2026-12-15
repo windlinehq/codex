@@ -1559,9 +1559,10 @@ export class WindlineCodex {
 }
 
 function isNativeTool(item: Record<string, unknown>): boolean {
-  return ["commandExecution", "fileChange", "webSearch", "imageView", "imageGeneration", "mcpToolCall", "plan", "collabAgentToolCall"].includes(String(item.type));
+  return ["commandExecution", "fileChange", "webSearch", "imageView", "imageGeneration", "mcpToolCall", "plan", "collabAgentToolCall", "sleep"].includes(String(item.type));
 }
 
 function nativeToolName(item: Record<string, unknown>): string {
+  if (item.type === "sleep") return "clock/sleep";
   return String(item.type ?? "native");
 }
