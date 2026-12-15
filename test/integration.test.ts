@@ -251,6 +251,63 @@ describe("windline-codex app-server integration", () => {
     expect(publicError).not.toHaveProperty("error.providerCode");
   });
 
+  it("uses read-only sandbox defaults for opted-in native tools on start, resume, and turn", async () => {
+    const harness = await start({ pluginConfig: { allowNativeTools: true } });
+    harness.enableNativeToolsPermission();
+    const first = inputMessage("native-user-1", "first");
+    const assistant = entry("native-assistant-1", 2, "assistant", [{ type: "text", text: "fixture response" }], {
+      origin: { provider: "windline-codex", model: "gpt-5.2", runId: "native-run-1" },
+    });
+    const second = entry("native-user-2", 3, "user", [{ type: "text", text: "second" }]);
+
+    await harness.call("run", runRequest({
+      runId: "native-run-1",
+      messages: undefined,
+      allowNativeTools: true,
+      handoff: handoff("session-native-defaults", [first], first.id),
+    }));
+    await harness.call("run", runRequest({
+      runId: "native-run-2",
+      messages: undefined,
+      allowNativeTools: true,
+      handoff: handoff("session-native-defaults", [first, assistant, second], second.id, {
+        previous: {
+          provider: "windline-codex",
+          model: "gpt-5.2",
+          runId: "native-run-1",
+          lastEntryId: assistant.id,
+          providerChanged: false,
+          modelChanged: false,
+        },
+      }),
+    }));
+
+    const requests = await harness.readLog();
+    const clientRequests = requests.filter((item) => item.direction === "client").map((item) => item.message);
+    const threadStart = clientRequests.find((message) => message.method === "thread/start");
+    const threadResume = clientRequests.find((message) => message.method === "thread/resume");
+    const turns = clientRequests.filter((message) => message.method === "turn/start");
+    expect(threadStart?.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "on-request" });
+    expect(threadResume?.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "on-request" });
+    expect(turns).toHaveLength(2);
+    for (const turn of turns) expect(turn.params).toMatchObject({ sandboxPolicy: { type: "readOnly", networkAccess: false } });
+  });
+
+  it("applies an explicit workspace-write native sandbox consistently", async () => {
+    const harness = await start({ pluginConfig: { allowNativeTools: true, nativeSandbox: "workspace-write" } });
+    harness.enableNativeToolsPermission();
+    await harness.call("run", runRequest({
+      allowNativeTools: true,
+      handoff: undefined,
+      messages: [{ id: "native-message", role: "user", parts: [{ type: "text", text: "hello" }] }],
+    }));
+
+    const threadStart = (await harness.requests("thread/start"))[0];
+    const turnStart = (await harness.requests("turn/start"))[0];
+    expect(threadStart?.params).toMatchObject({ sandbox: "workspace-write" });
+    expect(turnStart?.params).toMatchObject({ sandboxPolicy: { type: "workspaceWrite", networkAccess: false } });
+  });
+
   it("resumes a matching handoff and starts fresh after edited history", async () => {
     const harness = await start();
     const first = inputMessage("user-1", "first");

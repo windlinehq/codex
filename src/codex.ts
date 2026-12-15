@@ -553,7 +553,7 @@ export class WindlineCodex {
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
               approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
               approvalsReviewer: "user",
-              sandbox: req.allowNativeTools ? (this.config.nativeSandbox ?? "workspace-write") : "read-only",
+              sandbox: this.sandboxFor(req.allowNativeTools === true),
             });
             threadId = this.threadIdFrom(response, record.threadId);
             imported = missedHistory(record, handoff);
@@ -611,9 +611,7 @@ export class WindlineCodex {
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
               approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
               approvalsReviewer: "user",
-              sandboxPolicy: req.allowNativeTools
-                ? { type: this.config.nativeSandbox === "workspace-write" ? "workspaceWrite" : "readOnly", networkAccess: false }
-                : { type: "readOnly", networkAccess: false },
+              sandboxPolicy: this.sandboxPolicy(req.allowNativeTools === true),
             }, { timeoutMs: 30_000 });
           } catch (error) {
             if (sessionId) await this.cache!.delete(sessionId);
@@ -682,7 +680,7 @@ export class WindlineCodex {
       ephemeral,
       approvalPolicy: allowNative ? "on-request" : "untrusted",
       approvalsReviewer: "user",
-      sandbox: allowNative ? (this.config.nativeSandbox ?? "workspace-write") : "read-only",
+      sandbox: this.sandboxFor(allowNative),
       ...(req.systemPrompt ? { baseInstructions: req.systemPrompt } : {}),
       config: {
         "project_doc_max_bytes": 0,
@@ -738,9 +736,7 @@ export class WindlineCodex {
         ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
         approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
         approvalsReviewer: "user",
-        sandboxPolicy: req.allowNativeTools
-          ? { type: this.config.nativeSandbox === "workspace-write" ? "workspaceWrite" : "readOnly", networkAccess: false }
-          : { type: "readOnly", networkAccess: false },
+        sandboxPolicy: this.sandboxPolicy(req.allowNativeTools === true),
       }, { timeoutMs: 30_000 });
       state.accepted = true;
       const turn = isObject(response.turn) ? response.turn : {};
@@ -1147,10 +1143,21 @@ export class WindlineCodex {
       promptHash,
       toolHash,
       nativeTools,
-      sandbox: nativeTools ? (this.config.nativeSandbox ?? "workspace-write") : "read-only",
+      sandbox: this.sandboxFor(nativeTools),
       approvalPolicy: nativeTools ? "on-request" : "untrusted",
       nativeToolConfig: this.config.allowNativeTools === true,
     }));
+  }
+
+  private sandboxFor(allowNativeTools: boolean): "read-only" | "workspace-write" {
+    return allowNativeTools ? (this.config.nativeSandbox ?? "read-only") : "read-only";
+  }
+
+  private sandboxPolicy(allowNativeTools: boolean): { type: "readOnly" | "workspaceWrite"; networkAccess: false } {
+    return {
+      type: this.sandboxFor(allowNativeTools) === "workspace-write" ? "workspaceWrite" : "readOnly",
+      networkAccess: false,
+    };
   }
 
   private safeError(error: unknown): InferenceError {
