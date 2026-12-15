@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { expect, it } from "bun:test";
@@ -40,6 +40,22 @@ function objectNames(value: unknown, found: string[] = []): string[] {
   return found;
 }
 
+function additionalToolNames(value: unknown, namespace = "", found: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) additionalToolNames(item, namespace, found);
+  } else if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    if (object.type === "additional_tools") {
+      additionalToolNames(object.tools, namespace, found);
+    } else if (object.type === "namespace" && typeof object.name === "string") {
+      additionalToolNames(object.tools, object.name, found);
+    } else if ((object.type === "function" || object.type === "custom") && typeof object.name === "string") {
+      found.push(namespace === "clock" ? `${namespace}/${object.name}` : object.name);
+    }
+  }
+  return found;
+}
+
 async function listen(server: ReturnType<typeof createServer>): Promise<string> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -62,7 +78,6 @@ async function close(server: ReturnType<typeof createServer>): Promise<void> {
 
 async function makeCodexWrapper(options: {
   root: string;
-  cliHome: string;
   tracePath: string;
   cliPath: string;
   apiUrl: string;
@@ -85,12 +100,11 @@ import { appendFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 
 const cliPath = ${JSON.stringify(options.cliPath)};
-const cliHome = ${JSON.stringify(options.cliHome)};
 const tracePath = ${JSON.stringify(options.tracePath)};
 const configOverrides = ${JSON.stringify(configOverrides)}.flatMap((value) => ["-c", value]);
 const child = spawn(cliPath, [...process.argv.slice(2), ...configOverrides], {
   cwd: process.cwd(),
-  env: { ...process.env, HOME: cliHome, CODEX_DISABLE_TELEMETRY: "1" },
+  env: { ...process.env, CODEX_DISABLE_TELEMETRY: "1" },
   stdio: ["pipe", "pipe", "pipe"],
 });
 
@@ -150,14 +164,13 @@ child.on("close", (code, signal) => {
   return wrapperPath;
 }
 
-it("drives the plugin through the installed app-server and local Responses API", async () => {
-  if (!cliPath) throw new Error("Codex CLI is required for this live app-server test. Set WINDLINE_CODEX_CLI or install codex on PATH.");
+const liveTest = cliPath ? it : it.skip;
+
+liveTest("drives the plugin through the installed app-server and local Responses API", async () => {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-live-"));
-  const cliHome = join(root, "cli-home");
   const tracePath = join(root, "app-server.ndjson");
   const requests: RecordedRequest[] = [];
   let harness: TestHarness | undefined;
-  await mkdir(cliHome, { recursive: true });
   await writeFile(tracePath, "");
 
   const server = createServer((request, response) => {
@@ -192,7 +205,10 @@ it("drives the plugin through the installed app-server and local Responses API",
             type: "message",
             id: `msg_windline_offline_${requestIndex + 1}`,
             role: "assistant",
-            content: [{ type: "output_text", text: requestIndex === 1 ? "OFFLINE_OK" : "OFFLINE_RESUME_OK" }],
+            content: [{
+              type: "output_text",
+              text: requestIndex === 1 ? "OFFLINE_OK" : requestIndex === 2 ? "OFFLINE_RESUME_OK" : "OFFLINE_DEFAULT_MODEL_OK",
+            }],
           };
       const events = [
         { type: "response.created", response: { id: responseId } },
@@ -218,19 +234,21 @@ it("drives the plugin through the installed app-server and local Responses API",
 
   try {
     const apiUrl = await listen(server);
-    const wrapperPath = await makeCodexWrapper({ root, cliHome, tracePath, cliPath, apiUrl });
+    const wrapperPath = await makeCodexWrapper({ root, tracePath, cliPath, apiUrl });
     harness = await createHarness({ codexPath: wrapperPath });
     harness.enableTestPermissions();
 
     const capabilities = await harness.call("getCapabilities");
     const models = await harness.call("listModels");
     expect(models.length).toBeGreaterThan(0);
-    // Codex 0.177.4 uses the standard Responses API `tools` field for gpt-5.5.
-    // Its selected default model uses Responses Lite and places tools in an
-    // internal `additional_tools` input item that this fixture cannot serve.
+    // Keep coverage for the standard Responses tools field and the model
+    // Codex selects by default, which can expose additional_tools in input.
     const model = models.find((item: { id: string }) => item.id === "gpt-5.5");
     expect(model).toBeDefined();
     const modelId = model.id as string;
+    const defaultModel = models.find((item: { metadata?: Record<string, unknown> }) => item.metadata?.default === true);
+    expect(defaultModel).toBeDefined();
+    const defaultModelId = defaultModel.id as string;
     expect(model).toMatchObject({ provider: "windline-codex", id: modelId, supportsTools: true });
     expect(capabilities.supportsTools).toBe(true);
 
@@ -280,10 +298,22 @@ it("drives the plugin through the installed app-server and local Responses API",
     });
     expect(secondRun).toMatchObject({ reason: "stop", text: "OFFLINE_RESUME_OK" });
 
-    expect(requests).toHaveLength(3);
+    const defaultInput = entry("live-default-user", 1, "user", [{ type: "text", text: "Use the default model." }]);
+    const defaultRun = await harness.call("run", {
+      runId: "live-run-default-model",
+      model: defaultModelId,
+      handoff: handoff("live-default-session", [defaultInput], "live-default-user"),
+    });
+    expect(defaultRun).toMatchObject({ reason: "stop", text: "OFFLINE_DEFAULT_MODEL_OK" });
+
+    expect(requests).toHaveLength(4);
     expect(requests.every((item) => item.path === "/v1/responses")).toBe(true);
-    expect(requests.every((item) => item.body.model === modelId)).toBe(true);
+    expect(requests.slice(0, 3).every((item) => item.body.model === modelId)).toBe(true);
+    expect(requests[3]?.body.model).toBe(defaultModelId);
     expect(requests.every((item) => item.headers.authorization === undefined)).toBe(true);
+    const serializedRequests = JSON.stringify(requests.map((item) => item.body));
+    expect(serializedRequests).not.toContain("skills_instructions");
+    expect(serializedRequests).not.toContain("<skills_instructions>");
 
     const protocol = (await readFile(tracePath, "utf8")).split("\n").filter(Boolean)
       .map((line) => JSON.parse(line) as ProtocolRecord);
@@ -291,10 +321,10 @@ it("drives the plugin through the installed app-server and local Responses API",
       .map((record) => record.message);
     expect(clientMessages.some((message) => message.method === "initialize")).toBe(true);
     expect(clientMessages.some((message) => message.method === "model/list")).toBe(true);
-    expect(clientMessages.filter((message) => message.method === "thread/start")).toHaveLength(1);
+    expect(clientMessages.filter((message) => message.method === "thread/start")).toHaveLength(2);
     expect(clientMessages.filter((message) => message.method === "thread/resume")).toHaveLength(1);
     expect(clientMessages.filter((message) => message.method === "thread/inject_items")).toHaveLength(0);
-    expect(clientMessages.filter((message) => message.method === "turn/start")).toHaveLength(2);
+    expect(clientMessages.filter((message) => message.method === "turn/start")).toHaveLength(3);
 
     const startParams = clientMessages.find((message) => message.method === "thread/start")?.params as Record<string, unknown>;
     expect(startParams.dynamicTools).toEqual([{
@@ -311,7 +341,26 @@ it("drives the plugin through the installed app-server and local Responses API",
     expect(visibleToolNames).toContain("apply_patch");
     expect(visibleToolNames).not.toContain("tool_search");
     expect(visibleToolNames).not.toContain("view_image");
-    expect(capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name)).toEqual(["apply_patch"]);
+    const defaultRequest = requests.find((item) => item.body.model === defaultModelId);
+    const defaultInputItems = Array.isArray(defaultRequest?.body.input) ? defaultRequest.body.input : [];
+    const additionalTools = defaultInputItems.flatMap((item) =>
+      item && typeof item === "object" && (item as Record<string, unknown>).type === "additional_tools"
+        ? additionalToolNames(item)
+        : [],
+    );
+    expect(additionalTools).toEqual(expect.arrayContaining([
+      "exec",
+      "wait",
+      "send_message_to_user_async",
+      "clock/sleep",
+    ]));
+    expect(capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name)).toEqual([
+      "apply_patch",
+      "exec",
+      "wait",
+      "send_message_to_user_async",
+      "clock/sleep",
+    ]);
     if (!exposedTools.length) {
       const body = requests[0]?.body;
       const appServerRequestSummary = protocol.filter((record) => record.direction === "client")

@@ -55,7 +55,7 @@ mkdir -p "$WINDLINE_HOME/data/windline-codex/sessions/codex-home"
 CODEX_HOME="$WINDLINE_HOME/data/windline-codex/sessions/codex-home" codex login
 ```
 
-The adapter launches the app-server with `CODEX_HOME` set to that directory and filters the child environment. It does not use the host's default Codex home. Headless setups can instead set `apiKeyEnv` to the name of an environment variable, use `apiKey`, or configure `apiKeySecret`; the API key value is passed to the child process and is not written into the app-server request log.
+The adapter launches the app-server with an isolated `HOME` and `CODEX_HOME`; it does not read or write the host's Codex account files. Headless setups can provide `apiKey`, name an environment variable with `apiKeyEnv`, or configure a `secret@1` provider and `apiKeySecret`. Windline resolves the key only when the app-server is first needed and sends it through `account/login/start` using Codex's ephemeral credential store. It does not put the key in the child process environment or Codex config file.
 
 ## Permissions for an agent turn
 
@@ -130,10 +130,10 @@ bun test
 bun run typecheck
 ```
 
-The agent end-to-end test runs Core, the sibling `windline-agent`, this plugin, and the committed fake Codex app-server. It checks a completed agent turn, the isolated Codex home, the read-only sandbox, default-deny behavior, and the config and permission gates. It does not need Codex login or make paid calls. The optional `test/live.test.ts` case runs when a Codex CLI is found; it uses a local mock Responses API and checks that no Authorization header is sent.
+The agent end-to-end test runs Core, the sibling `windline-agent`, this plugin, and the committed fake Codex app-server. It checks a completed agent turn, the isolated Codex home, the read-only sandbox, default-deny behavior, and the config and permission gates. It does not need Codex login or make paid calls. The optional `test/live.test.ts` case runs when a Codex CLI is found and is skipped when none is installed. It uses a local mock Responses API to check the default model's `additional_tools` exposure, the standard Responses tool roundtrip, and absence of Authorization headers or `skills_instructions` in requests. It makes no real API calls.
 
 ## Limitations
 
-Windline tools are bridged through Codex app-server's experimental `dynamicTools` support. Changing tool definitions starts a fresh Codex thread. Codex may still expose unmediated native tools such as `apply_patch` and `tool_search`; the provider reports them and cannot disable them in all supported configurations. Native tools require the explicit opt-ins and grants above. `nativeSandbox` limits Codex execution but does not route native tools through Windline's `tools@1` mediation.
+Windline tools are bridged through Codex app-server's experimental `dynamicTools` support. Changing tool definitions starts a fresh Codex thread. The provider reports a conservative superset of native tools observed on the standard Responses model and Codex CLI 0.177.4's default model: `apply_patch`, plus model-dependent `exec`, `wait`, and `send_message_to_user_async` in the `functions` namespace and `clock/sleep`. Windline has not verified that Codex disables these tools, so it reports them as enabled and not disableable. Other CLI versions and models may expose a different set. Native tools require the explicit opt-ins and grants above. `nativeSandbox` restricts execution but does not route native tools through Windline's `tools@1` mediation.
 
 The current app-server protocol has no per-turn `maxOutputTokens` option. Requests that set it return `invalid_request` rather than silently ignoring the limit.
