@@ -62,68 +62,95 @@ The browser login command prints the ChatGPT authorization URL and waits for the
 
 Headless setups can provide `apiKey`, name an environment variable with `apiKeyEnv`, or configure a `secret@1` provider and `apiKeySecret`. Windline resolves the key only when the app-server is first needed and sends it through `account/login/start` using Codex's ephemeral credential store. It does not put the key in the child process environment or Codex config file. `status` identifies this as configuration-managed auth, and `logout` reports that a configured key can be applied again on later provider use. Remove the API key setting to use ChatGPT OAuth as the provider's auth source.
 
-## Permissions for an agent turn
+## Permissions for combined CLI and agent turns
 
-Core checks permissions at call time. Plugin manifest declarations do not grant permissions. For the full `agent@1` to `inference@1` path, grant the session owner:
+Core checks permissions at call time; plugin manifest declarations do not grant them. The Agent CLI runs as Core's `root` user, which owns projects and sessions created by the CLI. Grant that user:
 
 | Permission | Use |
 | --- | --- |
-| `agent.projects.write` | Create the project for the session. |
-| `agent.sessions.create` | Create the session with a delegated user identity. |
+| `agent.projects.read` | Find projects for session creation and project listing. |
+| `agent.projects.write` | Create or change projects. |
+| `agent.sessions.create` | Create sessions with a delegated user identity. |
+| `agent.sessions.*` | Read and write the CLI user's sessions, including send and resume. |
+| `inference.models.read` | List models through the provider. |
 | `inference.run` | Run a model turn. |
-| `inference.native_tools.use` | Required only when native tools are enabled for the turn. |
-| `inference.models.read` | Required when that user asks the agent to list models. |
+| `inference.providers.windline-codex.run` | Run the Codex provider. |
+| `inference.native_tools.use` | Required when native tools are enabled for the turn. |
 
-Attach `plugin:windline-agent` to a service user with these permissions:
+Attach `plugin:windline-agent` to a service user and grant it these permissions for the commands below:
 
 ```text
+agent.projects.read
 agent.projects.write
 agent.sessions.create
+agent.sessions.*
 inference.models.read
 inference.run
 inference.providers.windline-codex.run
+inference.native_tools.use
 ```
 
-Also grant `inference.native_tools.use` to that service user when native tools are enabled. Core checks the agent principal while the agent checks delegated project and session permissions, and `windline-codex` checks the calling agent principal for model access and provider runs.
+The `agent.projects.read` and `agent.sessions.*` grants support the Agent CLI's project lookup and session send/resume paths. `inference.native_tools.use` is needed on both the `root` user and service user when native tools are enabled. The provider config below keeps native execution read-only.
 
-The principal that calls `agent@1` also participates in inference permission checks. Attach it to the session owner's user or grant its attached user `inference.run` and, for native turns, `inference.native_tools.use`. Model listing through that caller also requires `inference.models.read`. The end-to-end fixture attaches its caller principal to the session owner and grants the above permissions through Core's host permission API.
+From this checkout, after copying the plugins and writing `config.toml`, grant the CLI owner and service principal through Core's host API:
 
-After attaching `plugin:windline-agent` to its service user, verify the grants through Core's host permission API. These checks use the same principal identities the plugins see:
+```sh
+bun - <<'TS'
+import { startCore } from "@windline/core";
 
-```ts
-const owner = core.permissions.createUser("agent-session-owner");
-const service = core.permissions.createUser("windline-agent-service");
-core.permissions.attachPrincipal("plugin:windline-agent", service.id);
-core.permissions.attachPrincipal("plugin:agent-caller", owner.id);
+const home = process.env.WINDLINE_HOME;
+if (!home) throw new Error("Set WINDLINE_HOME before granting plugin permissions.");
+const core = await startCore({ home });
+try {
+  const serviceId = "windline-agent-service";
+  const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
+  if (core.permissions.resolvePrincipal("plugin:windline-agent") !== service.id) {
+    core.permissions.attachPrincipal("plugin:windline-agent", service.id);
+  }
 
-const ownerChecks = [
-  "agent.projects.write",
-  "agent.sessions.create",
-  "inference.run",
-  "inference.native_tools.use",
-];
-const agentChecks = [
-  "agent.projects.write",
-  "agent.sessions.create",
-  "inference.models.read",
-  "inference.run",
-  "inference.providers.windline-codex.run",
-  "inference.native_tools.use",
-];
-
-for (const permission of ownerChecks) {
-  core.permissions.grantUserPermission(owner.id, permission);
-  if (!core.permissions.check({ permission, userId: owner.id }).allowed) throw new Error(`Missing ${permission}`);
+  const serviceGrants = [
+    "agent.projects.read",
+    "agent.projects.write",
+    "agent.sessions.create",
+    "agent.sessions.*",
+    "inference.models.read",
+    "inference.run",
+    "inference.providers.windline-codex.run",
+    "inference.native_tools.use",
+  ];
+  const ownerGrants = [
+    "agent.projects.read",
+    "agent.projects.write",
+    "agent.sessions.create",
+    "agent.sessions.*",
+    "inference.models.read",
+    "inference.run",
+    "inference.providers.windline-codex.run",
+    "inference.native_tools.use",
+  ];
+  for (const permission of serviceGrants) core.permissions.grantUserPermission(service.id, permission);
+  for (const permission of ownerGrants) core.permissions.grantUserPermission("root", permission);
+} finally {
+  await core.stop();
 }
-for (const permission of agentChecks) {
-  core.permissions.grantUserPermission(service.id, permission);
-  if (!core.permissions.check({ permission, principal: "plugin:windline-agent" }).allowed) throw new Error(`Missing ${permission}`);
-}
+TS
 ```
 
-The native permission entries are required for the example config above. Add `inference.models.read` to the owner list when the owner uses delegated model listing. If the calling principal is attached to a separate user, give that user `inference.run` and `inference.native_tools.use` too.
+Run the combined CLI flow from this checkout after authenticating the isolated Codex home or configuring an API key:
 
-Before enabling native tools, verify the relevant `core.permissions.check(...)` calls return `allowed: true` for the owner and the attached `plugin:windline-agent` principal. A native run requires all of these gates: `windline-agent.allowUnmediatedNativeTools = true`, `windline-codex.allowNativeTools = true`, and `inference.native_tools.use` for both the session owner and `plugin:windline-agent`. The provider sandbox defaults to read-only; `workspace-write` is available only as an explicit provider setting.
+```sh
+bun ../core/bin/windline.ts plugin codex models
+bun ../core/bin/windline.ts plugin agent project create --name demo --workspace "$PWD" --provider windline-codex --model gpt-5.2 --json
+# Use the project ID returned above.
+bun ../core/bin/windline.ts plugin agent session create --project PROJECT_ID --title "CLI conversation" --json
+# Use the session ID returned above.
+bun ../core/bin/windline.ts plugin agent session send SESSION_ID "Summarize this workspace"
+bun ../core/bin/windline.ts plugin agent session resume SESSION_ID <<'EOF'
+Continue from the previous answer.
+EOF
+```
+
+Before enabling native tools, verify the relevant `core.permissions.check(...)` calls return `allowed: true` for the `root` user and `plugin:windline-agent`. A native run requires `windline-agent.allowUnmediatedNativeTools = true`, `windline-codex.allowNativeTools = true`, and `inference.native_tools.use` for both identities. The provider sandbox defaults to read-only; `workspace-write` is available only as an explicit provider setting.
 
 ## Tests
 
@@ -135,7 +162,7 @@ bun test
 bun run typecheck
 ```
 
-The integration tests run Core, the sibling `windline-agent`, this plugin, and the committed fake Codex app-server. They cover app-server auth, the plugin commands through Core's CLI, the isolated Codex home, the read-only sandbox, default-deny behavior, and the config and permission gates. They do not need Codex login or make paid calls. The optional `test/live.test.ts` case runs when a Codex CLI is found and is skipped when none is installed. It uses a local mock Responses API to check the default model's `additional_tools` exposure, the standard Responses tool roundtrip, and absence of Authorization headers or `skills_instructions` in requests. It makes no real API calls.
+The combined CLI test runs `plugin codex models`, Agent project/session creation, `session send`, and piped `session resume` in separate Core processes. It checks that Codex resumes the same thread for turn two and uses the read-only sandbox. The integration tests use the sibling `windline-agent`, this plugin, and the committed fake Codex app-server; they do not need Codex login or make paid calls. The optional `test/live.test.ts` case uses a local mock Responses API to check the default model's `additional_tools` exposure, the standard Responses tool roundtrip, and absence of Authorization headers or `skills_instructions` in requests. It makes no real API calls.
 
 ## Limitations
 
