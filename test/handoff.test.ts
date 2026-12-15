@@ -164,6 +164,7 @@ describe("turnInput", () => {
         { type: "text", text: "Describe these files" },
         { type: "attachment_ref", attachmentId: "img-1", kind: "image", mimeType: "image/png", name: "image.png", sizeBytes: 3 },
         { type: "attachment_ref", attachmentId: "txt-1", kind: "file", mimeType: "text/plain", name: "notes.txt", sizeBytes: 5 },
+        { type: "attachment_ref", attachmentId: "audio-1", kind: "file", mimeType: "audio/wav", name: "voice.wav", sizeBytes: 5 },
         { type: "attachment_ref", attachmentId: "bin-1", kind: "file", mimeType: "application/pdf", name: "manual.pdf", sizeBytes: 8 },
       ],
     });
@@ -177,16 +178,18 @@ describe("turnInput", () => {
           reads.push(id);
           if (id === "img-1") return { data: Buffer.from("img").toString("base64"), mimeType: "image/png" };
           if (id === "txt-1") return { data: Buffer.from("alpha\nbeta").toString("base64"), mimeType: "text/plain" };
+          if (id === "audio-1") return { data: Buffer.from("audio").toString("base64"), mimeType: "audio/wav" };
           return { data: Buffer.from("%PDF-binary").toString("base64"), mimeType: "application/pdf" };
         },
       },
     });
 
-    expect(reads).toEqual(["img-1", "txt-1", "bin-1"]);
+    expect(reads).toEqual(["img-1", "txt-1", "audio-1", "bin-1"]);
     expect(result).toEqual([
       { type: "text", text: "Describe these files" },
       { type: "image", url: `data:image/png;base64,${Buffer.from("img").toString("base64")}` },
       { type: "text", text: "[Attached text file: notes.txt; text/plain]\nalpha\nbeta" },
+      { type: "audio", url: `data:audio/wav;base64,${Buffer.from("audio").toString("base64")}` },
       { type: "text", text: expect.stringContaining("Unsupported attachment: manual.pdf; application/pdf") },
     ]);
     expect(JSON.stringify(result)).not.toContain("scratch");
@@ -213,6 +216,7 @@ describe("turnInput", () => {
         { type: "text", text: "What is in this picture?" },
         { type: "image", data: Buffer.from("pic").toString("base64"), mimeType: "image/jpeg" },
         { type: "file", data: Buffer.from("hello").toString("base64"), mimeType: "text/plain", name: "hello.txt" },
+        { type: "file", data: Buffer.from("audio").toString("base64"), mimeType: "audio/mpeg", name: "voice.mp3" },
       ] },
     ];
     const result = await turnInput({ model: "gpt-test", messages }, {});
@@ -221,6 +225,8 @@ describe("turnInput", () => {
     expect(result[2]).toEqual({ type: "text", text: "[One-shot message; role=user]\nWhat is in this picture?" });
     expect(result[3]).toEqual({ type: "image", url: `data:image/jpeg;base64,${Buffer.from("pic").toString("base64")}` });
     expect(result[4]).toEqual({ type: "text", text: "[Attached text file: hello.txt; text/plain]\nhello" });
+    expect(result[5]).toEqual({ type: "audio", url: `data:audio/mpeg;base64,${Buffer.from("audio").toString("base64")}` });
+    expect(JSON.stringify(result)).not.toContain("audio_url");
   });
 
   test("rejects unresolved or mismatched image attachments with clear errors", async () => {

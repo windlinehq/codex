@@ -424,7 +424,7 @@ async function resolveAttachment(
 function attachmentAsInput(data: string, mimeType: string, name?: string, declaredSize?: number): unknown[] {
   const lowerMime = mimeType.toLowerCase();
   const dataUrl = `data:${mimeType};base64,${data}`;
-  if (lowerMime.startsWith("audio/")) return [{ type: "audio", audio_url: dataUrl }];
+  if (lowerMime.startsWith("audio/")) return [{ type: "audio", url: dataUrl }];
   if (!isTextMimeType(lowerMime)) return [textInput(unsupportedFileText(name, mimeType, declaredSize))];
   return inlineFile(data, mimeType, name);
 }
@@ -454,7 +454,7 @@ function inlineAttachment(data: string, mimeType: string, name?: string): unknow
   validateMimeType(mimeType);
   const lowerMime = mimeType.toLowerCase();
   if (lowerMime.startsWith("image/")) return [imageInput(data, mimeType)];
-  if (lowerMime.startsWith("audio/")) return [{ type: "audio", audio_url: `data:${mimeType};base64,${data}` }];
+  if (lowerMime.startsWith("audio/")) return [{ type: "audio", url: `data:${mimeType};base64,${data}` }];
   return inlineFile(data, mimeType, name);
 }
 
