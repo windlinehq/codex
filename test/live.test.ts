@@ -1,39 +1,32 @@
-import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { expect, it } from "bun:test";
+import { createHarness, entry, handoff, type TestHarness } from "./fixtures/harness.js";
 
 const cliPath = process.env.WINDLINE_CODEX_CLI ?? process.env.PATH?.split(delimiter)
   .map((directory) => join(directory, process.platform === "win32" ? "codex.exe" : "codex"))
   .find((candidate) => existsSync(candidate)) ?? "";
 
-type RecordedRequest = { path: string; headers: Record<string, string | string[] | undefined>; body: Record<string, unknown> };
+type RecordedRequest = {
+  path: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Record<string, unknown>;
+};
 
-function runCodex(args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number }): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(cliPath, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    const timer = setTimeout(() => child.kill("SIGTERM"), options.timeoutMs);
-    child.stdout.on("data", (chunk) => stdout.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    child.stderr.on("data", (chunk) => stderr.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      const output = {
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-      };
-      if (code === 0) resolve(output);
-      else reject(new Error(`Codex exited with ${signal ?? code}: ${output.stderr || output.stdout}`));
-    });
-  });
+type ProtocolRecord = { direction: string; message: Record<string, unknown> };
+
+function namedObjects(value: unknown, name: string, found: Record<string, unknown>[] = []): Record<string, unknown>[] {
+  if (Array.isArray(value)) {
+    for (const item of value) namedObjects(item, name, found);
+  } else if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    if (object.name === name) found.push(object);
+    for (const item of Object.values(object)) namedObjects(item, name, found);
+  }
+  return found;
 }
 
 async function listen(server: ReturnType<typeof createServer>): Promise<string> {
@@ -49,13 +42,111 @@ async function listen(server: ReturnType<typeof createServer>): Promise<string> 
   return `http://127.0.0.1:${address.port}`;
 }
 
-it.skipIf(!cliPath)("runs the installed Codex CLI against a local mock Responses API with an isolated home", async () => {
+async function close(server: ReturnType<typeof createServer>): Promise<void> {
+  if (!server.listening) return;
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+}
+
+async function makeCodexWrapper(options: {
+  root: string;
+  cliHome: string;
+  tracePath: string;
+  cliPath: string;
+  apiUrl: string;
+}): Promise<string> {
+  const wrapperPath = join(options.root, "codex-app-server-wrapper.mjs");
+  const configOverrides = [
+    'model_provider="windline-local"',
+    'model_providers.windline-local.name="Windline offline fixture"',
+    `model_providers.windline-local.base_url=${JSON.stringify(`${options.apiUrl}/v1`)}`,
+    'model_providers.windline-local.wire_api="responses"',
+    "model_providers.windline-local.requires_openai_auth=false",
+    "model_providers.windline-local.request_max_retries=0",
+    "model_providers.windline-local.stream_max_retries=0",
+    "check_for_update_on_startup=false",
+    "features.responses_websockets=false",
+    "analytics.enabled=false",
+  ];
+  const script = `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+
+const cliPath = ${JSON.stringify(options.cliPath)};
+const cliHome = ${JSON.stringify(options.cliHome)};
+const tracePath = ${JSON.stringify(options.tracePath)};
+const configOverrides = ${JSON.stringify(configOverrides)}.flatMap((value) => ["-c", value]);
+const child = spawn(cliPath, [...process.argv.slice(2), ...configOverrides], {
+  cwd: process.cwd(),
+  env: { ...process.env, HOME: cliHome, CODEX_DISABLE_TELEMETRY: "1" },
+  stdio: ["pipe", "pipe", "pipe"],
+});
+
+function recordLines(direction) {
+  let pending = "";
+  const record = (chunk) => {
+    pending += chunk.toString("utf8");
+    const lines = pending.split("\\n");
+    pending = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let message;
+      try { message = JSON.parse(line); } catch { message = { raw: line }; }
+      appendFileSync(tracePath, JSON.stringify({ direction, message }) + "\\n");
+    }
+  };
+  record.flush = () => {
+    if (!pending.trim()) return;
+    let message;
+    try { message = JSON.parse(pending); } catch { message = { raw: pending }; }
+    appendFileSync(tracePath, JSON.stringify({ direction, message }) + "\\n");
+    pending = "";
+  };
+  return record;
+}
+
+const recordClient = recordLines("client");
+const recordServer = recordLines("server");
+process.stdin.on("data", (chunk) => {
+  recordClient(chunk);
+  if (!child.stdin.write(chunk)) process.stdin.pause();
+});
+child.stdin.on("drain", () => process.stdin.resume());
+process.stdin.on("end", () => child.stdin.end());
+process.stdin.on("error", () => child.stdin.destroy());
+child.stdout.on("data", (chunk) => {
+  recordServer(chunk);
+  if (!process.stdout.write(chunk)) child.stdout.pause();
+});
+process.stdout.on("drain", () => child.stdout.resume());
+child.stderr.pipe(process.stderr);
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, () => child.kill(signal));
+}
+child.on("error", (error) => {
+  process.stderr.write(String(error) + "\\n");
+  process.exitCode = 1;
+});
+child.on("close", (code, signal) => {
+  recordClient.flush();
+  recordServer.flush();
+  process.exitCode = code ?? (signal ? 1 : 0);
+});
+`;
+  await writeFile(wrapperPath, script);
+  await chmod(wrapperPath, 0o755);
+  return wrapperPath;
+}
+
+it.skipIf(!cliPath)("drives the plugin through the installed app-server and local Responses API", async () => {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-live-"));
-  const codexHome = join(root, "codex-home");
-  const workspace = join(root, "workspace");
+  const cliHome = join(root, "cli-home");
+  const tracePath = join(root, "app-server.ndjson");
   const requests: RecordedRequest[] = [];
-  await mkdir(codexHome, { recursive: true });
-  await mkdir(workspace, { recursive: true });
+  let harness: TestHarness | undefined;
+  await mkdir(cliHome, { recursive: true });
+  await writeFile(tracePath, "");
 
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
@@ -64,9 +155,9 @@ it.skipIf(!cliPath)("runs the installed Codex CLI against a local mock Responses
       let body: Record<string, unknown> = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>; } catch {}
       requests.push({ path: request.url ?? "", headers: request.headers, body });
-      if (request.method !== "POST" || !request.url?.endsWith("/responses")) {
-        response.writeHead(404);
-        response.end("not found");
+      if (request.method !== "POST" || request.url !== "/v1/responses") {
+        response.writeHead(404, { "content-type": "text/plain" });
+        response.end("offline fixture only accepts POST /v1/responses");
         return;
       }
 
@@ -75,18 +166,26 @@ it.skipIf(!cliPath)("runs the installed Codex CLI against a local mock Responses
         "cache-control": "no-cache",
         connection: "keep-alive",
       });
-      const responseId = "resp_windline_offline";
+      const requestIndex = requests.length - 1;
+      const responseId = `resp_windline_offline_${requestIndex + 1}`;
+      const output = requestIndex === 0
+        ? {
+            type: "function_call",
+            id: "fc_windline_offline",
+            call_id: "call_windline_offline",
+            namespace: "codex_app",
+            name: "windline_offline_lookup",
+            arguments: JSON.stringify({ query: "windline" }),
+          }
+        : {
+            type: "message",
+            id: `msg_windline_offline_${requestIndex + 1}`,
+            role: "assistant",
+            content: [{ type: "output_text", text: requestIndex === 1 ? "OFFLINE_OK" : "OFFLINE_RESUME_OK" }],
+          };
       const events = [
         { type: "response.created", response: { id: responseId } },
-        {
-          type: "response.output_item.done",
-          item: {
-            type: "message",
-            role: "assistant",
-            id: "msg_windline_offline",
-            content: [{ type: "output_text", text: "OFFLINE_OK" }],
-          },
-        },
+        { type: "response.output_item.done", item: output },
         {
           type: "response.completed",
           response: {
@@ -94,9 +193,9 @@ it.skipIf(!cliPath)("runs the installed Codex CLI against a local mock Responses
             usage: {
               input_tokens: 12,
               input_tokens_details: { cached_tokens: 0 },
-              output_tokens: 1,
+              output_tokens: 2,
               output_tokens_details: { reasoning_tokens: 0 },
-              total_tokens: 13,
+              total_tokens: 14,
             },
           },
         },
@@ -106,60 +205,106 @@ it.skipIf(!cliPath)("runs the installed Codex CLI against a local mock Responses
     });
   });
 
-  let apiUrl = "";
   try {
-    apiUrl = await listen(server);
-    await writeFile(join(codexHome, "config.toml"), [
-      'model = "gpt-5.2"',
-      'model_provider = "windline-local"',
-      'approval_policy = "never"',
-      'sandbox_mode = "read-only"',
-      'check_for_update_on_startup = false',
-      'cli_auth_credentials_store = "ephemeral"',
-      "",
-      "[features]",
-      "responses_websockets = false",
-      "",
-      "[model_providers.windline-local]",
-      'name = "Windline offline fixture"',
-      `base_url = "${apiUrl}/v1"`,
-      'wire_api = "responses"',
-      "requires_openai_auth = false",
-      "request_max_retries = 0",
-      "stream_max_retries = 0",
-      "",
-      `[projects.${JSON.stringify(workspace)}]`,
-      'trust_level = "trusted"',
-      "",
-    ].join("\n"));
+    const apiUrl = await listen(server);
+    const wrapperPath = await makeCodexWrapper({ root, cliHome, tracePath, cliPath, apiUrl });
+    harness = await createHarness({ codexPath: wrapperPath });
+    harness.enableTestPermissions();
 
-    const env = {
-      ...process.env,
-      CODEX_HOME: codexHome,
-      HOME: join(root, "user-home"),
-      OPENAI_API_KEY: "windline-offline-fixture-key",
-      CODEX_DISABLE_TELEMETRY: "1",
+    const capabilities = await harness.call("getCapabilities");
+    const models = await harness.call("listModels");
+    expect(models.length).toBeGreaterThan(0);
+    const model = models.find((item: { metadata?: { default?: boolean } }) => item.metadata?.default) ?? models[0];
+    const modelId = model.id as string;
+    expect(model).toMatchObject({ provider: "windline-codex", id: modelId, supportsTools: true });
+    expect(capabilities.supportsTools).toBe(true);
+
+    const specification = {
+      name: "windline_offline_lookup",
+      description: "Look up a fixture record",
+      inputSchema: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+        additionalProperties: false,
+      },
     };
-    await mkdir(env.HOME, { recursive: true });
-    const result = await runCodex([
-      "exec",
-      "--ephemeral",
-      "--skip-git-repo-check",
-      "--model",
-      "gpt-5.2",
-      "--cd",
-      workspace,
-      "Reply with exactly the text OFFLINE_OK.",
-    ], { cwd: workspace, env, timeoutMs: 30_000 });
+    const toolCalls: Array<Record<string, unknown>> = [];
+    const firstInput = entry("live-user-1", 1, "user", [{ type: "text", text: "Look up windline." }]);
+    const firstRun = await harness.call("run", {
+      runId: "live-run-1",
+      model: modelId,
+      handoff: handoff("live-session", [firstInput], "live-user-1", { tools: [specification] }),
+    }, {
+      tools: {
+        list: () => [specification],
+        async call(callId: string, name: string, input: unknown) {
+          toolCalls.push({ callId, name, input });
+          return { content: [{ type: "text", text: "fixture result" }] };
+        },
+      },
+    });
+    expect(firstRun).toMatchObject({ reason: "stop", text: "OFFLINE_OK" });
 
-    expect(result.stdout).toContain("OFFLINE_OK");
-    expect(requests).toHaveLength(1);
-    expect(requests[0]?.path).toBe("/v1/responses");
-    expect(requests[0]?.body.model).toBe("gpt-5.2");
-    expect(JSON.stringify(requests[0]?.body)).toContain("OFFLINE_OK");
-    expect(requests[0]?.headers.authorization).toBeUndefined();
+    const firstAssistant = entry("live-assistant-1", 2, "assistant", [{ type: "text", text: firstRun.text }], {
+      origin: { provider: "windline-codex", model: modelId, runId: "live-run-1" },
+    });
+    const secondInput = entry("live-user-2", 3, "user", [{ type: "text", text: "Continue." }]);
+    const secondRun = await harness.call("run", {
+      runId: "live-run-2",
+      model: modelId,
+      handoff: handoff("live-session", [firstInput, firstAssistant, secondInput], "live-user-2", { tools: [specification] }),
+    }, {
+      tools: {
+        list: () => [specification],
+        async call(callId: string, name: string, input: unknown) {
+          toolCalls.push({ callId, name, input });
+          return { content: [{ type: "text", text: "fixture result" }] };
+        },
+      },
+    });
+    expect(secondRun).toMatchObject({ reason: "stop", text: "OFFLINE_RESUME_OK" });
+
+    expect(requests).toHaveLength(3);
+    expect(requests.every((item) => item.path === "/v1/responses")).toBe(true);
+    expect(requests.every((item) => item.body.model === modelId)).toBe(true);
+    expect(requests.every((item) => item.headers.authorization === undefined)).toBe(true);
+
+    const protocol = (await readFile(tracePath, "utf8")).split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as ProtocolRecord);
+    const clientMessages = protocol.filter((record) => record.direction === "client")
+      .map((record) => record.message);
+    expect(clientMessages.some((message) => message.method === "initialize")).toBe(true);
+    expect(clientMessages.some((message) => message.method === "model/list")).toBe(true);
+    expect(clientMessages.filter((message) => message.method === "thread/start")).toHaveLength(1);
+    expect(clientMessages.filter((message) => message.method === "thread/resume")).toHaveLength(1);
+    expect(clientMessages.filter((message) => message.method === "thread/inject_items")).toHaveLength(0);
+    expect(clientMessages.filter((message) => message.method === "turn/start")).toHaveLength(2);
+
+    const startParams = clientMessages.find((message) => message.method === "thread/start")?.params as Record<string, unknown>;
+    expect(startParams.dynamicTools).toEqual([{
+      type: "function",
+      name: "windline_offline_lookup",
+      description: "Look up a fixture record",
+      inputSchema: specification.inputSchema,
+    }]);
+
+    const exposedTools = namedObjects(requests[0]?.body, specification.name)
+      .filter((tool) => tool.description === specification.description);
+    const appServerToolRequests = protocol.filter((record) => record.direction === "server" && record.message.method === "item/tool/call");
+    expect(JSON.stringify(capabilities.unmediatedNativeTools)).toContain("apply_patch");
+    if (!exposedTools.length) {
+      throw new Error(`Codex reports supportsTools=${capabilities.supportsTools}, but the installed app-server did not expose ${specification.name} in the Responses API request body. App-server item/tool/call requests: ${appServerToolRequests.length}; Windline bridge calls: ${toolCalls.length}.`);
+    }
+    expect(JSON.stringify(exposedTools)).toContain("query");
+    expect(toolCalls).toEqual([{
+      callId: "call_windline_offline",
+      name: "windline_offline_lookup",
+      input: { query: "windline" },
+    }]);
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await harness?.dispose();
+    await close(server);
     await rm(root, { recursive: true, force: true });
   }
-}, 45_000);
+}, 120_000);

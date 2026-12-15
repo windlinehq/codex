@@ -55,7 +55,7 @@ async function installPlugin(home: string, name: string, sourceRepo: string, inc
   }
 }
 
-export async function createHarness(options: { scenario?: Scenario; withAgent?: boolean } = {}): Promise<TestHarness> {
+export async function createHarness(options: { scenario?: Scenario; withAgent?: boolean; codexPath?: string } = {}): Promise<TestHarness> {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-test-"));
   const home = join(root, "home");
   const pluginHome = join(home, "plugins");
@@ -77,7 +77,7 @@ export async function createHarness(options: { scenario?: Scenario; withAgent?: 
   ].join("\n"));
   await chmod(fakeCli, 0o755);
 
-  await writeFile(join(home, "config.toml"), `[windline-codex]\ncodexPath = ${JSON.stringify(fakeCli)}\n`);
+  await writeFile(join(home, "config.toml"), `[windline-codex]\ncodexPath = ${JSON.stringify(options.codexPath ?? fakeCli)}\n`);
 
   const probeDir = join(pluginHome, "test-probe");
   await mkdir(probeDir, { recursive: true });
