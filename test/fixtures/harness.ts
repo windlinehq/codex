@@ -2,7 +2,7 @@ import { access, chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { callScope } from "./probe-state.js";
+import { callScope, readEventEnds, resetEventEnds } from "./probe-state.js";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const codexRepo = join(repoRoot);
@@ -32,9 +32,11 @@ export type TestHarness = {
   codexHome: string;
   readLog(): Promise<Array<{ direction: string; message: Record<string, unknown> }>>;
   requests(method?: string): Promise<Array<Record<string, unknown>>>;
+  eventEnds(): Array<Record<string, unknown>>;
   call(method: string, ...args: unknown[]): Promise<any>;
   callAgent(method: string, ...args: unknown[]): Promise<any>;
   enableTestPermissions(): void;
+  enableNativeToolsPermission(): void;
   dispose(): Promise<void>;
 };
 
@@ -55,7 +57,12 @@ async function installPlugin(home: string, name: string, sourceRepo: string, inc
   }
 }
 
-export async function createHarness(options: { scenario?: Scenario; withAgent?: boolean; codexPath?: string } = {}): Promise<TestHarness> {
+export async function createHarness(options: {
+  scenario?: Scenario;
+  withAgent?: boolean;
+  codexPath?: string;
+  pluginConfig?: Record<string, string | boolean | number>;
+} = {}): Promise<TestHarness> {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-test-"));
   const home = join(root, "home");
   const pluginHome = join(home, "plugins");
@@ -77,7 +84,9 @@ export async function createHarness(options: { scenario?: Scenario; withAgent?: 
   ].join("\n"));
   await chmod(fakeCli, 0o755);
 
-  await writeFile(join(home, "config.toml"), `[windline-codex]\ncodexPath = ${JSON.stringify(options.codexPath ?? fakeCli)}\n`);
+  const pluginConfig = { codexPath: options.codexPath ?? fakeCli, ...options.pluginConfig };
+  const config = `[windline-codex]\n${Object.entries(pluginConfig).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join("\n")}\n`;
+  await writeFile(join(home, "config.toml"), config);
 
   const probeDir = join(pluginHome, "test-probe");
   await mkdir(probeDir, { recursive: true });
@@ -86,8 +95,10 @@ export async function createHarness(options: { scenario?: Scenario; withAgent?: 
     name: "test-probe",
     entry: "probe.ts",
     want: ["inference@1", ...(options.withAgent ? ["agent@1"] : [])],
+    hooks: ["inference@1:RunStart", "inference@1:Compaction"],
   }));
-  await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext } from ${JSON.stringify(probeStateUrl)};\nexport default { init(context: unknown) { bindProbeContext(context); } };\n`);
+  await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext, recordEventEnd } from ${JSON.stringify(probeStateUrl)};\nexport default { hooks: { "inference@1:RunStart": { end(end: unknown) { recordEventEnd(end); } }, "inference@1:Compaction": { end(end: unknown) { recordEventEnd(end); } } }, init(context: unknown) { bindProbeContext(context); } };\n`);
+  resetEventEnds();
 
   const { startCore } = await import(coreEntry) as { startCore(options: { home: string; scopeCallTimeoutMs?: number }): Promise<CoreRuntime> };
   const core = await startCore({ home, scopeCallTimeoutMs: 5000 });
@@ -123,6 +134,7 @@ export async function createHarness(options: { scenario?: Scenario; withAgent?: 
     requests: async (method) => (await readLog()).filter((entry) =>
       entry.direction === "client" && (method === undefined || entry.message.method === method),
     ).map((entry) => entry.message),
+    eventEnds: () => readEventEnds(),
     call: (method, ...args) => callScope("inference@1", "windline-codex", method, ...args),
     callAgent: (method, ...args) => callScope("agent@1", "windline-agent", method, ...args),
     enableTestPermissions() {
@@ -134,6 +146,9 @@ export async function createHarness(options: { scenario?: Scenario; withAgent?: 
       ]) grantPermission("test-probe", permission);
       // windline-agent calls inference providers under its own plugin principal.
       grantPermission("windline-agent", "inference.models.read");
+    },
+    enableNativeToolsPermission() {
+      grantPermission("test-probe", "inference.native_tools.use");
     },
     async dispose() {
       await core.stop();

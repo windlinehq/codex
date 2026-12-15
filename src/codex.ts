@@ -12,6 +12,7 @@ import type {
   InferenceCompactOptions,
   InferenceCompactResult,
   InferenceError,
+  InferenceRunEndSummary,
   InferenceRunOptions,
   InferenceRunRequest,
   InferenceRunResult,
@@ -161,6 +162,22 @@ function parseTurnFailure(turn: Record<string, unknown>): unknown {
   const codeInfo = isObject(error.codexErrorInfo) ? JSON.stringify(error.codexErrorInfo) : String(error.codexErrorInfo ?? "other");
   const wrapped = new InferencePluginError("provider_error", typeof error.message === "string" ? error.message : "Codex turn failed.", false, codeInfo);
   return wrapped;
+}
+
+function runEndSummary(result: InferenceRunResult): InferenceRunEndSummary {
+  return {
+    reason: result.reason,
+    ...(result.effortUsed ? { effortUsed: result.effortUsed } : {}),
+    ...(result.usage ? { usage: result.usage } : {}),
+    ...(result.compactions?.length ? { compactionCount: result.compactions.length } : {}),
+    ...(result.error ? {
+      error: {
+        code: result.error.code,
+        retryable: result.error.retryable,
+        ...(result.error.retryAfterMs !== undefined ? { retryAfterMs: result.error.retryAfterMs } : {}),
+      },
+    } : {}),
+  };
 }
 
 export class WindlineCodex {
@@ -448,9 +465,16 @@ export class WindlineCodex {
         if (Object.hasOwn(data, "effort")) effective.effort = data.effort as ReasoningEffort | undefined;
         if (Object.hasOwn(data, "fast")) effective.fast = data.fast as boolean | undefined;
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
-        this.validateRequest(effective);
-        result = await this.executeRun(runId, call, effective, opts);
-        return result;
+        try {
+          this.validateRequest(effective);
+          result = await this.executeRun(runId, call, effective, opts);
+        } catch (error) {
+          const mapped = this.safeError(error);
+          result = opts.signal?.aborted || mapped.code === "cancelled"
+            ? { reason: "cancelled", text: "" }
+            : { reason: "error", text: "", error: mapped };
+        }
+        return runEndSummary(result);
       }, { editableFields: ["/model", "/effort", "/fast", "/maxOutputTokens"] });
       if (emitted.cancelled || !result) {
         const error = { code: "permission_denied", message: "Inference run was rejected by a policy check.", retryable: false } as const;

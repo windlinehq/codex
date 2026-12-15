@@ -173,6 +173,84 @@ describe("windline-codex app-server integration", () => {
     expect(JSON.stringify(toolReply?.result)).toContain("fixture says yes");
   });
 
+  it("keeps run outputs and error details private from public Core event hooks", async () => {
+    const outputHarness = await start({
+      scenario: {
+        turns: [{
+          compaction: true,
+          reasoningDeltas: ["private reasoning"],
+          textDeltas: ['{"secret":"private structured output"}'],
+          usage: { inputTokens: 12, outputTokens: 7 },
+        }],
+      },
+    });
+    const previous = entry("private-history", 1, "user", [{ type: "text", text: "old context" }]);
+    const current = entry("private-input", 2, "user", [{ type: "text", text: "return structured output" }]);
+    const output = await outputHarness.call("run", runRequest({
+      runId: "private-output-run",
+      messages: undefined,
+      handoff: handoff("session-private-output", [previous, current], current.id),
+      effort: "high",
+      outputSchema: {
+        type: "object",
+        properties: { secret: { type: "string" } },
+        required: ["secret"],
+        additionalProperties: false,
+      },
+    }));
+
+    expect(output).toMatchObject({
+      reason: "stop",
+      text: '{"secret":"private structured output"}',
+      reasoning: "private reasoning",
+      structuredOutput: { secret: "private structured output" },
+      compactions: [{ owner: "harness", provider: "windline-codex", summary: null, coversThroughMessageId: "private-history" }],
+    });
+    const publicRun = outputHarness.eventEnds().find((event) => event.event === "RunStart");
+    expect(publicRun?.result).toEqual({
+      reason: "stop",
+      effortUsed: "high",
+      usage: expect.objectContaining({ inputTokens: 12, outputTokens: 7 }),
+      compactionCount: 1,
+    });
+    expect(publicRun?.result).not.toHaveProperty("text");
+    expect(publicRun?.result).not.toHaveProperty("reasoning");
+    expect(publicRun?.result).not.toHaveProperty("structuredOutput");
+    expect(publicRun?.result).not.toHaveProperty("compactions");
+
+    const publicCompaction = outputHarness.eventEnds().find((event) => event.event === "Compaction");
+    expect(publicCompaction?.data).toMatchObject({
+      owner: "harness",
+      provider: "windline-codex",
+      coversThroughMessageId: "private-history",
+    });
+    expect(publicCompaction?.data).not.toHaveProperty("summary");
+
+    const errorHarness = await start({
+      scenario: {
+        turns: [{
+          status: "failed",
+          error: {
+            message: "private provider error detail",
+            codexErrorInfo: "other",
+            additionalDetails: null,
+            misalignment: null,
+          },
+        }],
+      },
+    });
+    const failure = await errorHarness.call("run", runRequest({ runId: "private-error-run" }));
+    expect(failure).toMatchObject({
+      reason: "error",
+      error: { code: "provider_error", message: "private provider error detail", providerCode: "other" },
+    });
+    const publicError = errorHarness.eventEnds().find((event) => event.event === "RunStart")?.result;
+    expect(publicError).toEqual({ reason: "error", error: { code: "provider_error", retryable: false } });
+    expect(JSON.stringify(publicError)).not.toContain("private provider error detail");
+    expect(publicError).not.toHaveProperty("error.message");
+    expect(publicError).not.toHaveProperty("error.providerCode");
+  });
+
   it("resumes a matching handoff and starts fresh after edited history", async () => {
     const harness = await start();
     const first = inputMessage("user-1", "first");
