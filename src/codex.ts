@@ -668,6 +668,7 @@ export class WindlineCodex {
         "features.multi_agent_v2": false,
         "tools.experimental_request_user_input.enabled": false,
         "tools.update_plan.enabled": false,
+        "features.view_image": false,
         "agents.enabled": false,
       },
     };

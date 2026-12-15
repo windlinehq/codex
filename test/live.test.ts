@@ -29,6 +29,17 @@ function namedObjects(value: unknown, name: string, found: Record<string, unknow
   return found;
 }
 
+function objectNames(value: unknown, found: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) objectNames(item, found);
+  } else if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    if (typeof object.name === "string") found.push(object.name);
+    for (const item of Object.values(object)) objectNames(item, found);
+  }
+  return found;
+}
+
 async function listen(server: ReturnType<typeof createServer>): Promise<string> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -139,7 +150,8 @@ child.on("close", (code, signal) => {
   return wrapperPath;
 }
 
-it.skipIf(!cliPath)("drives the plugin through the installed app-server and local Responses API", async () => {
+it("drives the plugin through the installed app-server and local Responses API", async () => {
+  if (!cliPath) throw new Error("Codex CLI is required for this live app-server test. Set WINDLINE_CODEX_CLI or install codex on PATH.");
   const root = await mkdtemp(join(tmpdir(), "windline-codex-live-"));
   const cliHome = join(root, "cli-home");
   const tracePath = join(root, "app-server.ndjson");
@@ -173,7 +185,6 @@ it.skipIf(!cliPath)("drives the plugin through the installed app-server and loca
             type: "function_call",
             id: "fc_windline_offline",
             call_id: "call_windline_offline",
-            namespace: "codex_app",
             name: "windline_offline_lookup",
             arguments: JSON.stringify({ query: "windline" }),
           }
@@ -214,7 +225,11 @@ it.skipIf(!cliPath)("drives the plugin through the installed app-server and loca
     const capabilities = await harness.call("getCapabilities");
     const models = await harness.call("listModels");
     expect(models.length).toBeGreaterThan(0);
-    const model = models.find((item: { metadata?: { default?: boolean } }) => item.metadata?.default) ?? models[0];
+    // Codex 0.177.4 uses the standard Responses API `tools` field for gpt-5.5.
+    // Its selected default model uses Responses Lite and places tools in an
+    // internal `additional_tools` input item that this fixture cannot serve.
+    const model = models.find((item: { id: string }) => item.id === "gpt-5.5");
+    expect(model).toBeDefined();
     const modelId = model.id as string;
     expect(model).toMatchObject({ provider: "windline-codex", id: modelId, supportsTools: true });
     expect(capabilities.supportsTools).toBe(true);
@@ -292,11 +307,47 @@ it.skipIf(!cliPath)("drives the plugin through the installed app-server and loca
     const exposedTools = namedObjects(requests[0]?.body, specification.name)
       .filter((tool) => tool.description === specification.description);
     const appServerToolRequests = protocol.filter((record) => record.direction === "server" && record.message.method === "item/tool/call");
-    expect(JSON.stringify(capabilities.unmediatedNativeTools)).toContain("apply_patch");
+    const visibleToolNames = objectNames(requests[0]?.body.tools);
+    expect(visibleToolNames).toContain("apply_patch");
+    expect(visibleToolNames).not.toContain("tool_search");
+    expect(visibleToolNames).not.toContain("view_image");
+    expect(capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name)).toEqual(["apply_patch"]);
     if (!exposedTools.length) {
-      throw new Error(`Codex reports supportsTools=${capabilities.supportsTools}, but the installed app-server did not expose ${specification.name} in the Responses API request body. App-server item/tool/call requests: ${appServerToolRequests.length}; Windline bridge calls: ${toolCalls.length}.`);
+      const body = requests[0]?.body;
+      const appServerRequestSummary = protocol.filter((record) => record.direction === "client")
+        .map((record) => record.message)
+        .filter((message) => ["thread/start", "turn/start"].includes(String(message.method)))
+        .map((message) => {
+          const params = message.params as Record<string, unknown>;
+          return {
+            method: message.method,
+            dynamicToolNames: objectNames(params?.dynamicTools),
+            ...(typeof params?.sandbox === "string" ? { sandbox: params.sandbox } : {}),
+            ...(params?.sandboxPolicy ? { sandboxPolicy: params.sandboxPolicy } : {}),
+            ...(Array.isArray(params?.input) ? { inputCount: params.input.length } : {}),
+          };
+        });
+      throw new Error(`Codex reports supportsTools=${capabilities.supportsTools}, but the installed app-server did not expose ${specification.name} in the Responses API request body. App-server item/tool/call requests: ${appServerToolRequests.length}; Windline bridge calls: ${toolCalls.length}; request keys: ${JSON.stringify(Object.keys(body ?? {}))}; top-level tool names: ${JSON.stringify(objectNames(body?.tools))}; app-server requests: ${JSON.stringify(appServerRequestSummary)}`);
     }
-    expect(JSON.stringify(exposedTools)).toContain("query");
+    expect(exposedTools).toHaveLength(1);
+    expect(exposedTools[0]).toMatchObject({
+      type: "function",
+      name: specification.name,
+      description: specification.description,
+      parameters: specification.inputSchema,
+    });
+    if (toolCalls.length === 0) {
+      const apiMessages = requests.map((item) => ({
+        model: item.body.model,
+        toolNames: objectNames(item.body.tools),
+        tool_choice: item.body.tool_choice,
+      }));
+      const appServerItems = protocol.filter((record) => record.direction === "server")
+        .map((record) => record.message)
+        .filter((message) => ["item/started", "item/completed", "item/tool/call"].includes(String(message.method)))
+        .map((message) => ({ method: message.method, itemType: (message.params as Record<string, any>)?.item?.type }));
+      throw new Error(`Codex sent the dynamic tool but did not invoke it. Responses requests: ${JSON.stringify(apiMessages)}; app-server item types: ${JSON.stringify(appServerItems)}`);
+    }
     expect(toolCalls).toEqual([{
       callId: "call_windline_offline",
       name: "windline_offline_lookup",
