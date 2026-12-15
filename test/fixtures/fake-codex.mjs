@@ -192,6 +192,8 @@ async function emitTurn(threadId, turnId, turnScenario) {
     });
   }
 
+  if (turnScenario.hangAfterDeltas) return;
+
   const status = turnScenario.status ?? "completed";
   notification("turn/completed", {
     threadId,
@@ -219,6 +221,7 @@ async function handle(message) {
     respondError(id, failure);
     return;
   }
+  if (scenario.hangRequest === method) return;
 
   switch (method) {
     case "initialize":
@@ -301,6 +304,15 @@ async function handle(message) {
         threadId,
         turn: { id: turnId, status: "inProgress", items: [] },
       });
+      if (compactScenario.errorNotification) {
+        notification("error", {
+          threadId,
+          turnId,
+          error: compactScenario.turnError ?? { message: "fixture compaction error", codexErrorInfo: "invalidRequest" },
+          willRetry: compactScenario.willRetry === true,
+        });
+      }
+      if (compactScenario.hangAfterError) return;
       if (compactScenario.hang) return;
       if (compactScenario.contextCompaction !== false) {
         const item = { type: "contextCompaction", id: `item-${turnId}` };

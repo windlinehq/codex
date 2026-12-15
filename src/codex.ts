@@ -57,7 +57,13 @@ type TurnState = {
   turnId?: string;
   done: Promise<{ turn: Record<string, unknown>; cancelled: boolean }>;
   complete(turn: Record<string, unknown>): void;
-  cancel(): void;
+  cancel(): boolean;
+  fail(error: unknown): void;
+  interrupt?: () => void;
+  controller: AbortController;
+  allowedTools: Set<string>;
+  toolCalls: Set<string>;
+  terminal?: "completed" | "cancelled" | "failed";
   runId: string;
   req: InferenceRunRequest;
   opts: InferenceRunOptions;
@@ -80,6 +86,9 @@ type CompactState = {
   turnId?: string;
   sawCompaction: boolean;
   completed: boolean;
+  terminal: boolean;
+  cancelled?: boolean;
+  interrupt?: () => void;
   error?: unknown;
   finish(): void;
 };
@@ -99,6 +108,46 @@ function stable(value: unknown): string {
 
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
   try { callback?.(event); } catch { /* A consumer callback must not break protocol settlement. */ }
+}
+
+function cancelledError(message = "The Codex request was cancelled."): InferencePluginError {
+  return new InferencePluginError("cancelled", message);
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw cancelledError();
+}
+
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(cancelledError());
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener("abort", abort);
+    const abort = () => { cleanup(); reject(cancelledError()); };
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(
+      (value) => { cleanup(); resolve(value); },
+      (error) => { cleanup(); reject(error); },
+    );
+    if (signal.aborted) abort();
+  });
+}
+
+function turnIdFrom(params: Record<string, unknown>): string | undefined {
+  if (typeof params.turnId === "string") return params.turnId;
+  return isObject(params.turn) && typeof params.turn.id === "string" ? params.turn.id : undefined;
+}
+
+function turnWasCancelled(state: TurnState): boolean {
+  return state.terminal === "cancelled";
+}
+
+function waitBriefly(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -126,7 +175,7 @@ function jsonSchemaValidator(schema: Record<string, unknown>): (value: unknown) 
 function effortFor(model: ModelInfo | undefined, requested?: ReasoningEffort): ReasoningEffort | undefined {
   if (!requested) return undefined;
   const supported = (model?.efforts ?? []).filter((effort) => EFFORTS.includes(effort)).sort((a, b) => EFFORTS.indexOf(a) - EFFORTS.indexOf(b));
-  if (!supported.length) return requested;
+  if (!supported.length) return undefined;
   const index = EFFORTS.indexOf(requested);
   return supported.find((effort) => EFFORTS.indexOf(effort) >= index) ?? supported.at(-1);
 }
@@ -182,6 +231,7 @@ function runEndSummary(result: InferenceRunResult): InferenceRunEndSummary {
 }
 
 export class WindlineCodex {
+  private closed = false;
   private context?: PluginContext;
   private config: Config = {};
   private cache?: SessionCache;
@@ -195,7 +245,10 @@ export class WindlineCodex {
   private models?: ModelInfo[];
   private modelContextWindow = new Map<string, number>();
   private readonly activeTurns = new Map<string, TurnState>();
+  private readonly retiredTurns = new Map<string, TurnState>();
+  private readonly retiredTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly compacting = new Map<string, CompactState>();
+  private readonly retiredCompactTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly locks = new Map<string, Promise<void>>();
   private readonly scratchPaths = new Set<string>();
   private readonly methodNames = new Set(["getCapabilities", "listModels", "run", "compact"]);
@@ -220,15 +273,24 @@ export class WindlineCodex {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
     for (const turn of this.activeTurns.values()) {
       if (turn.turnId) void this.rpc?.request("turn/interrupt", { threadId: turn.threadId, turnId: turn.turnId }, { timeoutMs: 1_000 }).catch(() => {});
       turn.cancel();
     }
+    for (const timer of this.retiredTurnTimers.values()) clearTimeout(timer);
+    this.retiredTurnTimers.clear();
+    this.retiredTurns.clear();
+    for (const timer of this.retiredCompactTimers.values()) clearTimeout(timer);
+    this.retiredCompactTimers.clear();
     for (const compact of this.compacting.values()) {
       compact.error = new InferencePluginError("cancelled", "Codex app-server was unloaded.");
+      compact.cancelled = true;
+      compact.terminal = true;
       if (compact.turnId) void this.rpc?.request("turn/interrupt", { threadId: compact.threadId, turnId: compact.turnId }, { timeoutMs: 1_000 }).catch(() => {});
       compact.finish();
     }
+    this.compacting.clear();
     await this.rpc?.close();
     this.rpc = undefined;
     for (const path of this.scratchPaths) {
@@ -342,6 +404,7 @@ export class WindlineCodex {
   }
 
   private async ensureServer(): Promise<CodexAppServer> {
+    if (this.closed) throw new InferencePluginError("provider_unavailable", "Windline Codex is unloaded.", true);
     if (!this.rpc) throw new InferencePluginError("provider_unavailable", "Windline Codex is not initialized.", true);
     await this.rpc.start();
     await this.ensureAuth();
@@ -408,9 +471,10 @@ export class WindlineCodex {
     return this.fetchModels();
   }
 
-  private async fetchModels(force = false): Promise<ModelInfo[]> {
+  private async fetchModels(force = false, signal?: AbortSignal): Promise<ModelInfo[]> {
+    throwIfAborted(signal);
     if (this.models && !force) return this.models;
-    const rpc = await this.ensureServer();
+    const rpc = await abortable(this.ensureServer(), signal);
     const data: Record<string, unknown>[] = [];
     let cursor: string | undefined;
     const cursors = new Set<string>();
@@ -420,7 +484,7 @@ export class WindlineCodex {
         ...(cursor ? { cursor } : {}),
         limit: 100,
         includeHidden: true,
-      });
+      }, { signal });
       if (Array.isArray(page.data)) data.push(...page.data.filter(isObject));
       const nextCursor = typeof page.nextCursor === "string" && page.nextCursor.length ? page.nextCursor : undefined;
       if (nextCursor && (cursors.has(nextCursor) || cursors.size >= 1_000)) {
@@ -429,6 +493,7 @@ export class WindlineCodex {
       if (nextCursor) cursors.add(nextCursor);
       cursor = nextCursor;
     } while (cursor);
+    throwIfAborted(signal);
     this.models = data.map((model) => {
       const efforts = Array.isArray(model.supportedReasoningEfforts)
         ? model.supportedReasoningEfforts.flatMap((effort) => isObject(effort) && typeof effort.reasoningEffort === "string" && EFFORTS.includes(effort.reasoningEffort as ReasoningEffort) ? [effort.reasoningEffort as ReasoningEffort] : [])
@@ -472,7 +537,10 @@ export class WindlineCodex {
 
   private async run(call: CallInfo, original: InferenceRunRequest, opts: InferenceRunOptions): Promise<InferenceRunResult> {
     const runId = original.runId ?? randomUUID();
+    let finished = false;
     const finish = (result: InferenceRunResult): InferenceRunResult => {
+      if (finished) return result;
+      finished = true;
       safeCallback(opts.onEvent, {
         type: "finish",
         reason: result.reason,
@@ -526,6 +594,7 @@ export class WindlineCodex {
         }
         return runEndSummary(result);
       }, { editableFields: ["/model", "/effort", "/fast", "/maxOutputTokens"] });
+      if (!result && opts.signal?.aborted) return finish({ reason: "cancelled", text: "" });
       if (emitted.cancelled || !result) {
         const error = { code: "permission_denied", message: "Inference run was rejected by a policy check.", retryable: false } as const;
         return finish({ reason: "error", text: "", error });
@@ -571,9 +640,12 @@ export class WindlineCodex {
   private async executeRun(runId: string, call: CallInfo, req: InferenceRunRequest, opts: InferenceRunOptions): Promise<InferenceRunResult> {
     const sessionId = req.handoff?.sessionId;
     const run = async (): Promise<InferenceRunResult> => {
-      const rpc = await this.ensureServer();
-      await this.ensureAuth();
-      const models = await this.fetchModels();
+      throwIfAborted(opts.signal);
+      const input = await abortable(turnInput(req, opts), opts.signal);
+      throwIfAborted(opts.signal);
+      const rpc = await abortable(this.ensureServer(), opts.signal);
+      throwIfAborted(opts.signal);
+      const models = await this.fetchModels(false, opts.signal);
       const model = models.find((candidate) => candidate.id === req.model);
       if (!model) throw new InferencePluginError("model_not_found", `Codex model not found: ${req.model}.`);
       const requestedEffort = effortFor(model, req.effort);
@@ -581,10 +653,11 @@ export class WindlineCodex {
       const toolHash = hash(stable(tools));
       const promptHash = req.handoff?.systemPromptHash ?? hash(req.systemPrompt ?? "");
       const compatibility = this.compatibility(promptHash, toolHash, req.allowNativeTools === true);
-      if (!sessionId) return this.runOneShot(rpc, runId, req, opts, tools, model, requestedEffort);
+      if (!sessionId) return this.runOneShot(rpc, runId, req, opts, tools, model, requestedEffort, input);
       return this.withSessionLock(sessionId, async () => {
+        throwIfAborted(opts.signal);
         const handoff = req.handoff!;
-        let record = await this.cache!.get(sessionId);
+        let record = await abortable(this.cache!.get(sessionId), opts.signal);
         let threadId: string | undefined;
         let imported: HandoffEntry[] = [];
         const historyOpts = {
@@ -595,6 +668,7 @@ export class WindlineCodex {
         };
         const resume = record && canResume(record, handoff, compatibility);
         if (record && resume) {
+          let injectionAttempted = false;
           try {
             const response = await rpc.request<Record<string, unknown>>("thread/resume", {
               threadId: record.threadId,
@@ -605,54 +679,65 @@ export class WindlineCodex {
               approvalsReviewer: "user",
               sandbox: this.sandboxFor(req.allowNativeTools === true),
               config: this.codexConfigOverrides(),
-            });
+            }, { signal: opts.signal });
             threadId = this.threadIdFrom(response, record.threadId);
             imported = missedHistory(record, handoff);
             if (imported.length) {
               const items = historyItems(handoff, imported, historyOpts);
-              await rpc.request("thread/inject_items", { threadId, items });
+              injectionAttempted = true;
+              await rpc.request("thread/inject_items", { threadId, items }, { signal: opts.signal });
             }
           } catch {
+            if (opts.signal?.aborted) throw cancelledError();
+            if (injectionAttempted) await this.cache!.delete(sessionId);
             threadId = undefined;
+            record = undefined;
           }
         }
         if (!threadId) {
+          throwIfAborted(opts.signal);
           imported = missedHistory(undefined, handoff);
           const startParams = this.threadStartParams(req, tools, false);
-          const started = await rpc.request<Record<string, unknown>>("thread/start", startParams);
+          const started = await rpc.request<Record<string, unknown>>("thread/start", startParams, { signal: opts.signal });
           threadId = this.threadIdFrom(started);
           if (imported.length) {
             try {
               const items = historyItems(handoff, imported, { ...historyOpts, contextTokens: undefined });
-              await rpc.request("thread/inject_items", { threadId, items });
+              await rpc.request("thread/inject_items", { threadId, items }, { signal: opts.signal });
             } catch (error) {
               await this.cache!.delete(sessionId);
+              if (opts.signal?.aborted) throw cancelledError();
               throw error;
             }
           }
           record = undefined;
         }
-        const input = await turnInput(req, opts);
+        throwIfAborted(opts.signal);
         const beforeIndex = handoff.entries.findIndex((entry) => entry.id === handoff.input?.fromEntryId);
         const currentEntryBeforeTurn = beforeIndex > 0 ? handoff.entries[beforeIndex - 1]?.id : record?.seen.at(-1)?.id;
-        const turnState = this.newTurnState(threadId, runId, req, opts, currentEntryBeforeTurn, requestedEffort);
+        const turnState = this.newTurnState(threadId, runId, req, opts, currentEntryBeforeTurn, requestedEffort, tools);
         this.activeTurns.set(threadId, turnState);
         let interruptPromise: Promise<unknown> | undefined;
         let interruptSent = false;
         const interrupt = () => {
-          if (!turnState.turnId || interruptSent) return;
+          if (!turnState.turnId || interruptSent || !turnWasCancelled(turnState)) return;
           interruptSent = true;
-          interruptPromise = rpc.request("turn/interrupt", { threadId, turnId: turnState.turnId }, { timeoutMs: 1_000 }).catch(() => undefined);
+          interruptPromise = rpc.request("turn/interrupt", { threadId, turnId: turnState.turnId }, { timeoutMs: 250 }).catch(() => undefined);
         };
+        turnState.interrupt = interrupt;
         const abort = () => {
-          interrupt();
-          turnState.cancel();
+          if (turnState.cancel()) interrupt();
         };
         opts.signal?.addEventListener("abort", abort, { once: true });
+        if (opts.signal?.aborted) abort();
+        let turnStartAttempted = false;
         try {
           let response: Record<string, unknown>;
+          let startRequest: Promise<Record<string, unknown>> | undefined;
+          const startController = new AbortController();
           try {
-            response = await rpc.request<Record<string, unknown>>("turn/start", {
+            turnStartAttempted = true;
+            startRequest = rpc.request<Record<string, unknown>>("turn/start", {
               threadId,
               input,
               model: req.model,
@@ -663,15 +748,40 @@ export class WindlineCodex {
               approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
               approvalsReviewer: "user",
               sandboxPolicy: this.sandboxPolicy(req.allowNativeTools === true),
-            }, { timeoutMs: 30_000 });
+            }, { timeoutMs: 30_000, signal: startController.signal });
+            response = await abortable(startRequest, opts.signal);
           } catch (error) {
+            if (opts.signal?.aborted) {
+              if (startRequest) {
+                const captureLateStart = startRequest.then((lateResponse) => {
+                  const lateTurn = isObject(lateResponse.turn) ? lateResponse.turn : {};
+                  if (typeof lateTurn.id === "string") {
+                    turnState.turnId = lateTurn.id;
+                    interrupt();
+                  }
+                }).catch(() => {});
+                await waitBriefly(captureLateStart, 50);
+                if (!turnState.turnId) startController.abort();
+                await interruptPromise;
+              }
+              if (sessionId) await this.cache!.delete(sessionId);
+              turnState.cancel();
+              return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true);
+            }
             if (sessionId) await this.cache!.delete(sessionId);
             throw error;
           }
           turnState.accepted = true;
           const turn = isObject(response.turn) ? response.turn : {};
-          if (typeof turn.id === "string") turnState.turnId = turn.id;
-          if (opts.signal?.aborted) interrupt();
+          if (typeof turn.id === "string") {
+            if (turnState.turnId && turnState.turnId !== turn.id) throw new InferencePluginError("provider_error", "Codex turn id did not match its start notification.");
+            turnState.turnId = turn.id;
+          }
+          if (turnWasCancelled(turnState)) interrupt();
+          if (turnWasCancelled(turnState)) {
+            if (sessionId) await this.cache!.delete(sessionId);
+            return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true);
+          }
           if (record) {
             await this.cache!.set(sessionId, {
               ...record,
@@ -694,30 +804,30 @@ export class WindlineCodex {
               compactions: [],
             });
           }
-          const settled = await this.awaitTurn(turnState, opts.signal);
-          if (settled.cancelled || opts.signal?.aborted) {
-            interrupt();
-            await interruptPromise;
-          }
+          const settled = await this.awaitTurn(turnState);
+          if (settled.cancelled) await interruptPromise;
           return await this.resultForTurn(runId, req, turnState, settled.turn, call);
         } catch (error) {
-          if (opts.signal?.aborted || turnState.settled) {
+          if (opts.signal?.aborted || turnWasCancelled(turnState)) {
+            turnState.cancel();
+            interrupt();
             return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true);
           }
-          interrupt();
-          await interruptPromise;
+          turnState.fail(error);
           if (sessionId) await this.cache!.delete(sessionId);
           throw error;
         } finally {
           opts.signal?.removeEventListener("abort", abort);
           this.activeTurns.delete(threadId);
+          if (turnStartAttempted && turnWasCancelled(turnState) && !turnState.turnId) this.rememberRetiredTurn(turnState);
         }
-      });
+      }, opts.signal);
     };
     try {
       return await run();
     } catch (error) {
       const mapped = this.safeError(error);
+      if (opts.signal?.aborted || mapped.code === "cancelled") return { reason: "cancelled", text: "" };
       return { reason: "error", text: "", error: mapped };
     }
   }
@@ -771,26 +881,32 @@ export class WindlineCodex {
     tools: InferenceToolSpec[],
     model: ModelInfo,
     effort?: ReasoningEffort,
+    input: unknown[] = [],
   ): Promise<InferenceRunResult> {
-    const started = await rpc.request<Record<string, unknown>>("thread/start", this.threadStartParams(req, tools, true));
+    const started = await rpc.request<Record<string, unknown>>("thread/start", this.threadStartParams(req, tools, true), { signal: opts.signal });
     const threadId = this.threadIdFrom(started);
-    const state = this.newTurnState(threadId, runId, req, opts, undefined, effort);
+    const state = this.newTurnState(threadId, runId, req, opts, undefined, effort, tools);
     this.activeTurns.set(threadId, state);
     let interruptPromise: Promise<unknown> | undefined;
     let interruptSent = false;
     const interrupt = () => {
-      if (!state.turnId || interruptSent) return;
+      if (!state.turnId || interruptSent || !turnWasCancelled(state)) return;
       interruptSent = true;
-      interruptPromise = rpc.request("turn/interrupt", { threadId, turnId: state.turnId }, { timeoutMs: 1_000 }).catch(() => undefined);
+      interruptPromise = rpc.request("turn/interrupt", { threadId, turnId: state.turnId }, { timeoutMs: 250 }).catch(() => undefined);
     };
+    state.interrupt = interrupt;
     const abort = () => {
-      interrupt();
-      state.cancel();
+      if (state.cancel()) interrupt();
     };
     opts.signal?.addEventListener("abort", abort, { once: true });
+    if (opts.signal?.aborted) abort();
+    let turnStartAttempted = false;
     try {
-      const input = await turnInput(req, opts);
-      const response = await rpc.request<Record<string, unknown>>("turn/start", {
+      if (turnWasCancelled(state)) return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true);
+      turnStartAttempted = true;
+      const startController = new AbortController();
+      let startRequest: Promise<Record<string, unknown>>;
+      startRequest = rpc.request<Record<string, unknown>>("turn/start", {
         threadId,
         input,
         model: req.model,
@@ -800,25 +916,50 @@ export class WindlineCodex {
         approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
         approvalsReviewer: "user",
         sandboxPolicy: this.sandboxPolicy(req.allowNativeTools === true),
-      }, { timeoutMs: 30_000 });
+      }, { timeoutMs: 30_000, signal: startController.signal });
+      let response: Record<string, unknown>;
+      try {
+        response = await abortable(startRequest, opts.signal);
+      } catch (error) {
+        if (opts.signal?.aborted) {
+          const captureLateStart = startRequest.then((lateResponse) => {
+            const lateTurn = isObject(lateResponse.turn) ? lateResponse.turn : {};
+            if (typeof lateTurn.id === "string") {
+              state.turnId = lateTurn.id;
+              interrupt();
+            }
+          }).catch(() => {});
+          await waitBriefly(captureLateStart, 50);
+          if (!state.turnId) startController.abort();
+          await interruptPromise;
+          throw cancelledError();
+        }
+        throw error;
+      }
       state.accepted = true;
       const turn = isObject(response.turn) ? response.turn : {};
-      if (typeof turn.id === "string") state.turnId = turn.id;
-      if (opts.signal?.aborted) interrupt();
-      const settled = await this.awaitTurn(state, opts.signal);
-      if (settled.cancelled || opts.signal?.aborted) {
-        interrupt();
-        await interruptPromise;
+      if (typeof turn.id === "string") {
+        if (state.turnId && state.turnId !== turn.id) throw new InferencePluginError("provider_error", "Codex turn id did not match its start notification.");
+        state.turnId = turn.id;
       }
+      if (turnWasCancelled(state)) interrupt();
+      const settled = turnWasCancelled(state)
+        ? { turn: { status: "interrupted" }, cancelled: true }
+        : await this.awaitTurn(state);
+      if (settled.cancelled) await interruptPromise;
       return await this.resultForTurn(runId, req, state, settled.turn, undefined);
     } catch (error) {
-      if (opts.signal?.aborted || state.settled) return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true);
-      interrupt();
-      await interruptPromise;
+      if (opts.signal?.aborted || turnWasCancelled(state)) {
+        state.cancel();
+        interrupt();
+        return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true);
+      }
+      state.fail(error);
       throw error;
     } finally {
       opts.signal?.removeEventListener("abort", abort);
       this.activeTurns.delete(threadId);
+      if (turnStartAttempted && turnWasCancelled(state) && !state.turnId) this.rememberRetiredTurn(state);
     }
   }
 
@@ -829,28 +970,69 @@ export class WindlineCodex {
     opts: InferenceRunOptions,
     currentEntryBeforeTurn: string | undefined,
     effortUsed?: ReasoningEffort,
+    tools: InferenceToolSpec[] = [],
   ): TurnState {
-    let complete!: (turn: Record<string, unknown>) => void;
-    let cancel!: () => void;
-    const done = new Promise<{ turn: Record<string, unknown>; cancelled: boolean }>((resolveDone) => {
-      complete = (turn) => resolveDone({ turn, cancelled: false });
-      cancel = () => resolveDone({ turn: { status: "interrupted" }, cancelled: true });
-    });
-    return {
-      threadId, runId, req, opts, done, complete, cancel,
-      text: "", reasoning: "", reasoningItems: new Set(), compactions: [], accepted: false, settled: false,
-      ...(effortUsed ? { effortUsed } : {}),
-      ...(currentEntryBeforeTurn ? { currentEntryBeforeTurn } : {}),
-    };
+    let state!: TurnState;
+    let resolveDone!: (value: { turn: Record<string, unknown>; cancelled: boolean }) => void;
+    const done = new Promise<{ turn: Record<string, unknown>; cancelled: boolean }>((resolve) => { resolveDone = resolve; });
+    state = {
+        threadId, runId, req, opts, done, complete: (turn) => {
+          if (state.terminal) return;
+          const status = turn.status;
+          if (status === "interrupted") {
+            state.terminal = "cancelled";
+            state.controller.abort();
+            resolveDone({ turn, cancelled: true });
+            return;
+          }
+          if (status === "failed") {
+            state.terminal = "failed";
+            state.failed = true;
+            state.error ??= parseTurnFailure(turn);
+            state.controller.abort();
+            resolveDone({ turn, cancelled: false });
+            return;
+          }
+          if (status !== "completed") {
+            state.terminal = "failed";
+            state.failed = true;
+            state.error ??= new InferencePluginError("provider_error", "Codex returned an unknown turn status.");
+            state.controller.abort();
+            resolveDone({ turn: { ...turn, status: "failed" }, cancelled: false });
+            return;
+          }
+          state.terminal = "completed";
+          if (!state.text && typeof turn.lastAgentMessage === "string" && turn.lastAgentMessage) {
+            state.text = turn.lastAgentMessage;
+            safeCallback(state.opts.onEvent, { type: "text_delta", text: turn.lastAgentMessage });
+          }
+          state.controller.abort();
+          resolveDone({ turn, cancelled: false });
+        }, cancel: () => {
+          if (state.terminal) return false;
+          state.terminal = "cancelled";
+          state.controller.abort();
+          resolveDone({ turn: { status: "interrupted" }, cancelled: true });
+          return true;
+        }, fail: (error) => {
+          if (state.terminal) return;
+          state.terminal = "failed";
+          state.failed = true;
+          state.error = error;
+          state.controller.abort();
+          resolveDone({ turn: { status: "failed" }, cancelled: false });
+        }, controller: new AbortController(), allowedTools: new Set(tools.map((tool) => tool.name)), toolCalls: new Set(),
+        text: "", reasoning: "", reasoningItems: new Set(), compactions: [], accepted: false, settled: false,
+        ...(effortUsed ? { effortUsed } : {}),
+        ...(currentEntryBeforeTurn ? { currentEntryBeforeTurn } : {}),
+      };
+    return state;
   }
 
-  private async awaitTurn(state: TurnState, signal?: AbortSignal): Promise<{ turn: Record<string, unknown>; cancelled: boolean }> {
-    if (signal?.aborted) state.cancel();
+  private async awaitTurn(state: TurnState): Promise<{ turn: Record<string, unknown>; cancelled: boolean }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<{ turn: Record<string, unknown>; cancelled: false }>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new InferencePluginError("provider_unavailable", "Codex turn timed out.", true)), TURN_TIMEOUT);
-    });
-    try { return await Promise.race([state.done, timeout]); }
+    timer = setTimeout(() => state.fail(new InferencePluginError("provider_unavailable", "Codex turn timed out.", true)), TURN_TIMEOUT);
+    try { return await state.done; }
     finally { if (timer) clearTimeout(timer); }
   }
 
@@ -863,7 +1045,7 @@ export class WindlineCodex {
     cancelled = false,
   ): Promise<InferenceRunResult> {
     state.settled = true;
-    const status = cancelled || turn.status === "interrupted" ? "cancelled" : turn.status;
+    const status = cancelled || turnWasCancelled(state) || turn.status === "interrupted" ? "cancelled" : turn.status;
     let result: InferenceRunResult;
     if (status === "cancelled") {
       result = { reason: "cancelled", text: state.text, ...(state.reasoning ? { reasoning: state.reasoning } : {}), ...(state.usage ? { usage: state.usage } : {}), ...(state.compactions.length ? { compactions: state.compactions } : {}), ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}) };
@@ -873,13 +1055,13 @@ export class WindlineCodex {
     } else {
       const lastMessage = typeof turn.lastAgentMessage === "string" ? turn.lastAgentMessage : "";
       const text = state.text || lastMessage;
-      if (!state.text && lastMessage) safeCallback(state.opts.onEvent, { type: "text_delta", text: lastMessage });
       let structuredOutput: unknown;
       let outputError: InferenceError | undefined;
       if (req.outputSchema) {
         try {
-          structuredOutput = JSON.parse(text);
-          if (!jsonSchemaValidator(req.outputSchema)(structuredOutput)) throw new Error("Codex output does not match outputSchema.");
+          const candidate: unknown = JSON.parse(text);
+          if (!jsonSchemaValidator(req.outputSchema)(candidate)) throw new Error("Codex output does not match outputSchema.");
+          structuredOutput = candidate;
         } catch (error) {
           outputError = { code: "provider_error", message: error instanceof Error ? error.message : "Codex returned invalid structured output.", retryable: false };
         }
@@ -891,7 +1073,7 @@ export class WindlineCodex {
         ...(state.usage ? { usage: state.usage } : {}),
         ...(state.compactions.length ? { compactions: state.compactions } : {}),
         ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}),
-        ...(structuredOutput === undefined ? {} : { structuredOutput }),
+        ...(!outputError && structuredOutput !== undefined ? { structuredOutput } : {}),
         ...(outputError ? { error: outputError } : {}),
       };
     }
@@ -913,15 +1095,17 @@ export class WindlineCodex {
           await this.cache!.delete(sessionId);
         }
       }
-      for (const report of state.compactions) {
-        await this.emitCompaction(call, {
-          handoff: req.handoff,
-          model: req.model,
-          runId,
-          ...(req.ownerUserId ? { ownerUserId: req.ownerUserId } : {}),
-          ...(req.workspaceDir ? { workspaceDir: req.workspaceDir } : {}),
-          trigger: "auto",
-        }, report);
+      if (state.terminal === "completed" && !this.closed) {
+        for (const report of state.compactions) {
+          await this.emitCompaction(call, {
+            handoff: req.handoff,
+            model: req.model,
+            runId,
+            ...(req.ownerUserId ? { ownerUserId: req.ownerUserId } : {}),
+            ...(req.workspaceDir ? { workspaceDir: req.workspaceDir } : {}),
+            trigger: "auto",
+          }, report);
+        }
       }
     }
     return result;
@@ -937,11 +1121,11 @@ export class WindlineCodex {
       this.models = undefined;
       this.modelContextWindow.clear();
       for (const state of this.activeTurns.values()) {
-        state.error = failure;
-        state.complete({ status: "failed" });
+        state.fail(failure);
       }
       for (const state of this.compacting.values()) {
         state.error = failure;
+        state.terminal = true;
         state.finish();
       }
       return;
@@ -956,15 +1140,46 @@ export class WindlineCodex {
     const params = isObject(message.params) ? message.params : undefined;
     if (!params || typeof params.threadId !== "string") return;
     const threadId = params.threadId;
-    const state = this.activeTurns.get(threadId);
-    const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
-    if (state && (!state.turnId || !turnId || state.turnId === turnId)) this.onTurnMessage(state, message, params);
+    const state = this.activeTurns.get(threadId) ?? this.retiredTurns.get(threadId);
+    if (state) {
+      const turnId = turnIdFrom(params);
+      if (message.method === "turn/started" && turnId) {
+        if (!state.turnId || state.turnId === turnId) {
+          state.turnId = turnId;
+          if (state.terminal === "cancelled") state.interrupt?.();
+          if (!state.terminal) this.onTurnMessage(state, message, params);
+        }
+      } else if (state.turnId && turnId === state.turnId && !state.terminal) {
+        this.onTurnMessage(state, message, params);
+      } else if (!state.turnId && message.method === "turn/completed" && turnId && !state.terminal) {
+        state.turnId = turnId;
+        this.onTurnMessage(state, message, params);
+      } else if (!state.req.handoff && !state.turnId && !turnId && message.method === "item/completed" && isObject(params.item) && params.item.type === "agentMessage" && !state.terminal) {
+        // A one-shot thread has no prior turn, so its final assistant snapshot
+        // can safely supply text even when an app-server build omits turnId.
+        this.onTurnMessage(state, message, params);
+      }
+      if (message.method === "turn/completed" && this.retiredTurns.has(threadId)) this.clearRetiredTurn(threadId);
+    }
     const compact = this.compacting.get(threadId);
-    if (compact) this.onCompactMessage(compact, message, params);
+    if (compact) {
+      const turnId = turnIdFrom(params);
+      if (message.method === "turn/started" && turnId && (!compact.turnId || compact.turnId === turnId)) {
+        compact.turnId = turnId;
+        if (compact.terminal) compact.interrupt?.();
+        else this.onCompactMessage(compact, message, params);
+      } else if (compact.turnId && turnId === compact.turnId && !compact.terminal) {
+        this.onCompactMessage(compact, message, params);
+      } else if (!compact.turnId && message.method === "turn/completed" && turnId && !compact.terminal) {
+        compact.turnId = turnId;
+        this.onCompactMessage(compact, message, params);
+      }
+      if (message.method === "turn/completed" && compact.terminal && turnId === compact.turnId) this.clearRetiredCompact(threadId);
+    }
   }
 
   private onTurnMessage(state: TurnState, message: RpcMessage, params: Record<string, unknown>): void {
-    if (message.method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") state.turnId = params.turn.id;
+    if (state.terminal || state.settled) return;
     if (message.method === "item/agentMessage/delta" && typeof params.delta === "string") {
       state.text += params.delta;
       safeCallback(state.opts.onEvent, { type: "text_delta", text: params.delta });
@@ -986,13 +1201,8 @@ export class WindlineCodex {
     if (message.method === "item/started" && isObject(params.item)) this.onNativeToolStart(state, params.item);
     if (message.method === "item/completed" && isObject(params.item)) this.onItemCompleted(state, params.item);
     if (message.method === "thread/tokenUsage/updated" && isObject(params.tokenUsage)) this.onUsage(state, params.tokenUsage);
-    if (message.method === "error" && params.willRetry !== true) {
-      state.failed = true;
-      state.error = this.turnError(params.error);
-    }
+    if (message.method === "error" && params.willRetry !== true) state.fail(this.turnError(params.error));
     if (message.method === "turn/completed" && isObject(params.turn)) {
-      if (typeof params.turn.id === "string") state.turnId = params.turn.id;
-      if (params.turn.status === "failed") state.error = parseTurnFailure(params.turn);
       state.complete(params.turn);
     }
   }
@@ -1052,10 +1262,22 @@ export class WindlineCodex {
   }
 
   private onCompactMessage(state: CompactState, message: RpcMessage, params: Record<string, unknown>): void {
-    if (message.method === "turn/started" && isObject(params.turn) && typeof params.turn.id === "string") state.turnId = params.turn.id;
+    if (state.terminal) return;
+    if (message.method === "error" && params.willRetry !== true) {
+      state.error = this.turnError(params.error);
+      state.terminal = true;
+      state.finish();
+      return;
+    }
     if (message.method === "item/completed" && isObject(params.item) && params.item.type === "contextCompaction") state.sawCompaction = true;
-    if (message.method === "turn/completed") state.completed = true;
-    if (state.sawCompaction && state.completed) state.finish();
+    if (message.method === "turn/completed" && isObject(params.turn)) {
+      state.completed = params.turn.status === "completed";
+      if (params.turn.status === "failed") state.error = parseTurnFailure(params.turn);
+      else if (params.turn.status === "interrupted") state.error = new InferencePluginError("provider_error", "Codex native compaction was interrupted.");
+      else if (params.turn.status !== "completed") state.error = new InferencePluginError("provider_error", "Codex native compaction returned an unknown turn status.");
+      state.terminal = true;
+      state.finish();
+    }
   }
 
   private async onServerRequest(message: RpcMessage): Promise<unknown> {
@@ -1072,8 +1294,14 @@ export class WindlineCodex {
     const threadId = typeof params.threadId === "string" ? params.threadId : "";
     const state = this.activeTurns.get(threadId);
     const name = String(params.tool ?? "");
-    const callId = String(params.callId ?? randomUUID());
-    if (!state || !state.opts.tools || state.settled || state.opts.signal?.aborted) return { errorMessage: "Windline tool bridge is unavailable.", success: false };
+    const callId = typeof params.callId === "string" ? params.callId : "";
+    const turnId = typeof params.turnId === "string" ? params.turnId : "";
+    if (!state || !state.opts.tools || !callId || !turnId || state.turnId !== turnId || state.terminal || state.settled || state.opts.signal?.aborted) {
+      return { errorMessage: "Windline tool bridge is unavailable for this Codex turn.", success: false };
+    }
+    if (!state.allowedTools.has(name)) return { errorMessage: "Codex requested a tool that Windline did not advertise.", success: false };
+    if (state.toolCalls.has(callId)) return { errorMessage: "Codex reused a tool call id.", success: false };
+    state.toolCalls.add(callId);
     let input: unknown = params.arguments ?? {};
     if (typeof input === "string") {
       try { input = JSON.parse(input); } catch { return { errorMessage: "Tool arguments are not valid JSON.", success: false }; }
@@ -1081,10 +1309,12 @@ export class WindlineCodex {
     safeCallback(state.opts.onEvent, { type: "tool_call_start", callId, name, input, mediation: "windline" });
     let result: InferenceToolResult;
     try {
-      result = await state.opts.tools.call(callId, name, input, state.opts.signal ?? new AbortController().signal);
+      result = await abortable(Promise.resolve().then(() => state.opts.tools!.call(callId, name, input, state.controller.signal)), state.controller.signal);
     } catch (error) {
+      if (state.terminal || state.settled) return { errorMessage: "The Codex turn ended before the tool completed.", success: false };
       result = { content: [{ type: "text", text: error instanceof Error ? error.message : "Tool call failed." }], isError: true };
     }
+    if (state.terminal || state.settled) return { errorMessage: "The Codex turn ended before the tool completed.", success: false };
     safeCallback(state.opts.onEvent, { type: "tool_call_end", callId, name, mediation: "windline", result });
     const contentItems = result.content.map((part) => {
       if (part.type === "image") return { type: "inputImage", imageUrl: `data:${part.mimeType};base64,${part.data}` };
@@ -1105,11 +1335,12 @@ export class WindlineCodex {
       this.requirePermission(call, inferencePermissions.run);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER));
       if (!req || !req.handoff || !req.model || req.instructions) return { status: "unavailable" };
-      if (opts.signal?.aborted) throw new InferencePluginError("cancelled", "Native Codex compaction was cancelled.");
-      const rpc = await this.ensureServer();
+      throwIfAborted(opts.signal);
+      const rpc = await abortable(this.ensureServer(), opts.signal);
       const sessionId = req.handoff.sessionId;
       return await this.withSessionLock(sessionId, async () => {
-        const record = await this.cache!.get(sessionId);
+        throwIfAborted(opts.signal);
+        const record = await abortable(this.cache!.get(sessionId), opts.signal);
         if (!record || !record.seen.length) return { status: "unavailable" };
         const toolHash = hash(stable(canonToolSpecs(req.handoff.tools)));
         const promptHash = req.handoff.systemPromptHash ?? hash("");
@@ -1119,6 +1350,11 @@ export class WindlineCodex {
           this.compatibility(promptHash, toolHash, allowNativeTools),
         ));
         if (!compatible || missedHistory(record, req.handoff).length > 0) return { status: "unavailable" };
+        const boundary = [...req.handoff.entries].reverse().find((entry) =>
+          record.seen.some((seen) => seen.id === entry.id && seen.hash === entry.hash) ||
+          (entry.origin?.provider === PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId)),
+        )?.id;
+        if (!boundary) throw new InferencePluginError("provider_error", "Codex native compaction has no matching Windline history boundary.");
         try {
           await rpc.request("thread/resume", {
             threadId: record.threadId,
@@ -1130,25 +1366,49 @@ export class WindlineCodex {
             sandbox: "read-only",
           }, { signal: opts.signal });
         } catch {
-          if (opts.signal?.aborted) throw new InferencePluginError("cancelled", "Native Codex compaction was cancelled.");
+          if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
           return { status: "unavailable" };
         }
-        const state: CompactState = { threadId: record.threadId, sawCompaction: false, completed: false, finish: () => {} };
-        let finish!: () => void;
-        const done = new Promise<void>((resolveDone) => { finish = resolveDone; });
-        state.finish = finish;
+        let resolveDone!: () => void;
+        const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+        let finished = false;
+        const state: CompactState = {
+          threadId: record.threadId,
+          sawCompaction: false,
+          completed: false,
+          terminal: false,
+          finish: () => { if (!finished) { finished = true; resolveDone(); } },
+        };
         this.compacting.set(record.threadId, state);
+        let interruptSent = false;
+        const interrupt = () => {
+          if (!state.turnId || interruptSent) return;
+          interruptSent = true;
+          void rpc.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }, { timeoutMs: 1_000 }).catch(() => undefined);
+        };
+        state.interrupt = interrupt;
+        const abort = () => {
+          if (state.terminal) return;
+          state.cancelled = true;
+          state.error = cancelledError("Native Codex compaction was cancelled.");
+          state.terminal = true;
+          interrupt();
+          state.finish();
+        };
+        opts.signal?.addEventListener("abort", abort, { once: true });
+        if (opts.signal?.aborted) abort();
         let attempted = false;
         try {
+          throwIfAborted(opts.signal);
           attempted = true;
-          await rpc.request("thread/compact/start", { threadId: record.threadId }, { timeoutMs: 30_000 });
-          await this.waitCompact(done, opts.signal);
+          await rpc.request("thread/compact/start", { threadId: record.threadId }, {
+            timeoutMs: Math.min(30_000, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT),
+            signal: opts.signal,
+          });
+          await this.waitCompact(done, Math.min(TURN_TIMEOUT, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT));
+          if (opts.signal?.aborted || state.cancelled) throw cancelledError("Native Codex compaction was cancelled.");
           if (state.error) throw state.error;
-          const boundary = [...req.handoff.entries].reverse().find((entry) =>
-            record.seen.some((seen) => seen.id === entry.id && seen.hash === entry.hash) ||
-            (entry.origin?.provider === PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId)),
-          )?.id;
-          if (!boundary) return { status: "unavailable" };
+          if (!state.completed || !state.sawCompaction) throw new InferencePluginError("provider_error", "Codex native compaction completed without a contextCompaction item.");
           const report: CompactionReport = { owner: "harness", provider: PROVIDER, summary: null, coversThroughMessageId: boundary };
           await this.cache!.set(sessionId, {
             ...record,
@@ -1158,40 +1418,39 @@ export class WindlineCodex {
           await this.emitCompaction(call, req, report);
           return { status: "compacted", report };
         } catch (error) {
-          if (state.turnId) await rpc.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }, { timeoutMs: 1_000 }).catch(() => {});
+          if (!state.terminal) {
+            state.terminal = true;
+            state.error = error;
+            interrupt();
+            state.finish();
+          }
           if (attempted) await this.cache!.delete(sessionId);
-          if (opts.signal?.aborted || error instanceof InferencePluginError && error.inferenceError.code === "cancelled") {
-            throw new InferencePluginError("cancelled", "Native Codex compaction was cancelled.");
+          if (opts.signal?.aborted || state.cancelled || error instanceof InferencePluginError && error.inferenceError.code === "cancelled") {
+            throw cancelledError("Native Codex compaction was cancelled.");
           }
           throw error;
         } finally {
-          this.compacting.delete(record.threadId);
+          opts.signal?.removeEventListener("abort", abort);
+          if (attempted && state.terminal && !state.turnId) this.rememberRetiredCompact(state);
+          else this.clearRetiredCompact(record.threadId);
         }
-      });
+      }, opts.signal);
     } catch (error) {
       const mapped = this.safeError(error);
-      if (opts.signal?.aborted || mapped.code === "cancelled") throw new InferencePluginError("cancelled", "Native Codex compaction was cancelled.");
+      if (opts.signal?.aborted || mapped.code === "cancelled") throw cancelledError("Native Codex compaction was cancelled.");
       throw new InferencePluginError(mapped.code, mapped.message, mapped.retryable);
     }
   }
 
-  private async waitCompact(done: Promise<void>, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) throw new InferencePluginError("cancelled", "Native Codex compaction was cancelled.");
+  private async waitCompact(done: Promise<void>, timeoutMs: number): Promise<void> {
     let timeout: ReturnType<typeof setTimeout> | undefined;
-    let abort: (() => void) | undefined;
-    const timed = new Promise<never>((_resolve, reject) => { timeout = setTimeout(() => reject(new InferencePluginError("provider_unavailable", "Codex compaction timed out.", true)), TURN_TIMEOUT); });
-    const aborted = new Promise<never>((_resolve, reject) => {
-      abort = () => reject(new InferencePluginError("cancelled", "Native Codex compaction was cancelled."));
-      signal?.addEventListener("abort", abort, { once: true });
-    });
-    try { await Promise.race([done, timed, aborted]); }
-    finally {
-      if (timeout) clearTimeout(timeout);
-      if (abort) signal?.removeEventListener("abort", abort);
-    }
+    const timed = new Promise<never>((_resolve, reject) => { timeout = setTimeout(() => reject(new InferencePluginError("provider_unavailable", "Codex compaction timed out.", true)), timeoutMs); });
+    try { await Promise.race([done, timed]); }
+    finally { if (timeout) clearTimeout(timeout); }
   }
 
   private async emitCompaction(call: CallInfo, req: InferenceCompactRequest, report: CompactionReport): Promise<void> {
+    if (this.closed) return;
     const data = {
       owner: "harness",
       provider: PROVIDER,
@@ -1243,17 +1502,58 @@ export class WindlineCodex {
     throw new InferencePluginError("provider_error", "Codex app-server did not return a thread id.");
   }
 
-  private async withSessionLock<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+  private rememberRetiredTurn(state: TurnState): void {
+    this.clearRetiredTurn(state.threadId);
+    this.retiredTurns.set(state.threadId, state);
+    const timer = setTimeout(() => this.clearRetiredTurn(state.threadId), 30_000);
+    timer.unref?.();
+    this.retiredTurnTimers.set(state.threadId, timer);
+  }
+
+  private clearRetiredTurn(threadId: string): void {
+    const timer = this.retiredTurnTimers.get(threadId);
+    if (timer) clearTimeout(timer);
+    this.retiredTurnTimers.delete(threadId);
+    this.retiredTurns.delete(threadId);
+  }
+
+  private rememberRetiredCompact(state: CompactState): void {
+    this.clearRetiredCompact(state.threadId);
+    this.compacting.set(state.threadId, state);
+    const timer = setTimeout(() => this.clearRetiredCompact(state.threadId), 30_000);
+    timer.unref?.();
+    this.retiredCompactTimers.set(state.threadId, timer);
+  }
+
+  private clearRetiredCompact(threadId: string): void {
+    const timer = this.retiredCompactTimers.get(threadId);
+    if (timer) clearTimeout(timer);
+    this.retiredCompactTimers.delete(threadId);
+    this.compacting.delete(threadId);
+  }
+
+  private async withSessionLock<T>(sessionId: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    throwIfAborted(signal);
     const previous = this.locks.get(sessionId) ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((resolveCurrent) => { release = resolveCurrent; });
     const queued = previous.then(() => current);
     this.locks.set(sessionId, queued);
-    await previous;
-    try { return await operation(); }
+    let acquired = false;
+    try {
+      await abortable(previous, signal);
+      acquired = true;
+      throwIfAborted(signal);
+      return await operation();
+    }
     finally {
-      release();
-      if (this.locks.get(sessionId) === queued) this.locks.delete(sessionId);
+      if (acquired) {
+        release();
+        if (this.locks.get(sessionId) === queued) this.locks.delete(sessionId);
+      } else {
+        void previous.then(release, release);
+        void queued.then(() => { if (this.locks.get(sessionId) === queued) this.locks.delete(sessionId); });
+      }
     }
   }
 }
