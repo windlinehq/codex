@@ -1,0 +1,351 @@
+#!/usr/bin/env node
+// A deterministic Codex app-server peer. It speaks the newline-delimited JSON
+// protocol on stdio and records both directions for black-box assertions.
+import { appendFileSync, readFileSync } from "node:fs";
+
+const scenario = JSON.parse(readFileSync(process.env.WINDLINE_CODEX_SCENARIO, "utf8"));
+const logPath = process.env.WINDLINE_CODEX_LOG;
+let buffer = "";
+let turnIndex = 0;
+let serverRequestId = 1;
+let threadIndex = 0;
+const activeTurns = new Map();
+const pendingServerRequests = new Map();
+
+function record(direction, message) {
+  appendFileSync(logPath, `${JSON.stringify({ direction, message })}\n`);
+}
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+  record("server", message);
+}
+
+function respond(id, result) {
+  send({ id, result });
+}
+
+function respondError(id, error) {
+  send({ id, error });
+}
+
+function notification(method, params) {
+  send({ method, params });
+}
+
+function request(method, params) {
+  const id = `fake-${serverRequestId++}`;
+  const promise = new Promise((resolve) => pendingServerRequests.set(String(id), resolve));
+  send({ id, method, params });
+  return promise;
+}
+
+function model(id, overrides = {}) {
+  return {
+    id,
+    model: id,
+    upgrade: null,
+    upgradeInfo: null,
+    availabilityNux: null,
+    displayName: `Fixture ${id}`,
+    description: "Deterministic local model fixture",
+    modelSpecialty: null,
+    hidden: false,
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh"].map((reasoningEffort) => ({
+      reasoningEffort,
+      description: `Fixture ${reasoningEffort} effort`,
+    })),
+    defaultReasoningEffort: "medium",
+    inputModalities: ["text", "image"],
+    supportsPersonality: false,
+    multiAgentVersion: null,
+    additionalSpeedTiers: [],
+    serviceTiers: [{ id: "fast", name: "Fast", description: "Fixture fast tier" }],
+    defaultServiceTier: null,
+    availableAccessPrograms: null,
+    isDefault: false,
+    ...overrides,
+  };
+}
+
+function thread(id, modelId = "gpt-5.2") {
+  return {
+    id,
+    sessionId: `session-${id}`,
+    forkedFromId: null,
+    attachedToThreadId: null,
+    parentThreadId: null,
+    preview: "fixture thread",
+    ephemeral: false,
+    section: null,
+    sectionEnteredAt: null,
+    projectId: null,
+    historyMode: "normal",
+    modelProvider: "openai",
+    model: modelId,
+    reasoningEffort: "medium",
+    createdAt: 0,
+    updatedAt: 0,
+    status: { type: "idle" },
+    path: null,
+    turns: [],
+  };
+}
+
+function completedTurn(threadId, turnId, status = "completed", error = null) {
+  return {
+    id: turnId,
+    clientTurnId: null,
+    rootTurnId: null,
+    items: [],
+    itemsView: "full",
+    status,
+    error,
+    startedAt: 0,
+    completedAt: 0,
+    durationMs: 1,
+  };
+}
+
+function configuredFailure(method) {
+  const failure = scenario.failRequest;
+  if (!failure || failure.method !== method || failure.used) return undefined;
+  failure.used = true;
+  return failure.error ?? { code: -32001, message: `fixture rejected ${method}` };
+}
+
+async function emitTurn(threadId, turnId, turnScenario) {
+  notification("turn/started", {
+    threadId,
+    turn: { id: turnId, status: "inProgress", items: [] },
+  });
+
+  if (turnScenario.approval) {
+    const result = await request(turnScenario.approval.method ?? "item/commandExecution/requestApproval", {
+      threadId,
+      turnId,
+      itemId: "approval-item",
+      kind: "command",
+      command: ["sh", "-c", "printf unsafe"],
+      cwd: "/tmp",
+      reason: "fixture approval probe",
+      ...(turnScenario.approval.params ?? {}),
+    });
+    record("server-result", { kind: "approval", result });
+  }
+
+  if (turnScenario.toolCall) {
+    const toolCall = turnScenario.toolCall;
+    const result = await request("item/tool/call", {
+      threadId,
+      turnId,
+      callId: toolCall.callId ?? `tool-call-${turnId}`,
+      namespace: null,
+      tool: toolCall.name,
+      arguments: toolCall.input ?? {},
+      ...(toolCall.supportedResultFormat ? { supportedResultFormat: toolCall.supportedResultFormat } : {}),
+    });
+    record("server-result", { kind: "tool", result });
+  }
+
+  for (const [index, delta] of (turnScenario.reasoningDeltas ?? []).entries()) {
+    notification("item/reasoning/summaryTextDelta", {
+      threadId,
+      turnId,
+      itemId: `reasoning-${turnId}`,
+      delta,
+      summaryIndex: index,
+    });
+  }
+
+  for (const delta of turnScenario.textDeltas ?? ["fixture response"]) {
+    notification("item/agentMessage/delta", {
+      threadId,
+      turnId,
+      itemId: `message-${turnId}`,
+      delta,
+    });
+  }
+
+  if (turnScenario.compaction) {
+    const item = { type: "contextCompaction", id: `compaction-${turnId}` };
+    notification("item/started", { threadId, turnId, item, startedAtMs: 1 });
+    notification("item/completed", { threadId, turnId, item: { ...item, startedAtMs: 1, completedAtMs: 2 }, completedAtMs: 2 });
+  }
+
+  if (turnScenario.usage) {
+    notification("thread/tokenUsage/updated", {
+      threadId,
+      turnId,
+      tokenUsage: {
+        total: {
+          inputTokens: turnScenario.usage.inputTokens,
+          outputTokens: turnScenario.usage.outputTokens,
+          reasoningOutputTokens: turnScenario.usage.reasoningOutputTokens ?? 0,
+          cachedInputTokens: turnScenario.usage.cachedInputTokens ?? 0,
+          cacheWriteInputTokens: turnScenario.usage.cacheWriteInputTokens ?? 0,
+        },
+        last: { totalTokens: turnScenario.usage.inputTokens + turnScenario.usage.outputTokens },
+        modelContextWindow: 128000,
+      },
+    });
+  }
+
+  const status = turnScenario.status ?? "completed";
+  notification("turn/completed", {
+    threadId,
+    turn: completedTurn(threadId, turnId, status, turnScenario.error ?? null),
+  });
+  activeTurns.delete(threadId);
+}
+
+async function handle(message) {
+  record("client", message);
+  if (message.method === "initialized") return;
+
+  if (message.method === undefined && message.id !== undefined) {
+    const resolve = pendingServerRequests.get(String(message.id));
+    if (resolve) {
+      pendingServerRequests.delete(String(message.id));
+      resolve(message.result ?? message.error);
+    }
+    return;
+  }
+
+  const { id, method, params = {} } = message;
+  const failure = configuredFailure(method);
+  if (failure) {
+    respondError(id, failure);
+    return;
+  }
+
+  switch (method) {
+    case "initialize":
+      respond(id, {
+        userAgent: "codex-fixture/1.0.0",
+        codexHome: process.env.CODEX_HOME,
+        platformFamily: "unix",
+        platformOs: "linux",
+      });
+      return;
+    case "account/read":
+      respond(id, scenario.account ?? {
+        account: { type: "apiKey" },
+        userId: "fixture-account",
+        requiresOpenaiAuth: false,
+      });
+      return;
+    case "model/list": {
+      const pages = scenario.modelPages ?? [
+        { data: [model("gpt-5.2", { isDefault: true })], nextCursor: "page-2" },
+        { data: [model("gpt-5.1")], nextCursor: null },
+      ];
+      const pageIndex = params.cursor ? Number(String(params.cursor).replace("page-", "")) - 1 : 0;
+      respond(id, pages[pageIndex] ?? { data: [], nextCursor: null });
+      return;
+    }
+    case "thread/start": {
+      const threadId = scenario.threadId ?? `fixture-thread-${++threadIndex}`;
+      respond(id, {
+        thread: thread(threadId, params.model ?? "gpt-5.2"),
+        model: params.model ?? "gpt-5.2",
+        modelProvider: "openai",
+        serviceTier: null,
+        disabledPluginIds: [],
+        cwd: params.cwd ?? process.cwd(),
+        runtimeWorkspaceRoots: [],
+        instructionSources: [],
+        approvalPolicy: params.approvalPolicy ?? "untrusted",
+        approvalsReviewer: "user",
+        sandbox: { type: "readOnly" },
+        activePermissionProfile: null,
+      });
+      return;
+    }
+    case "thread/resume": {
+      const threadId = params.threadId;
+      respond(id, {
+        thread: thread(threadId, params.model ?? "gpt-5.2"),
+        model: params.model ?? "gpt-5.2",
+        modelProvider: "openai",
+        serviceTier: null,
+        disabledPluginIds: [],
+        cwd: params.cwd ?? process.cwd(),
+        runtimeWorkspaceRoots: [],
+        instructionSources: [],
+        approvalPolicy: params.approvalPolicy ?? "untrusted",
+        approvalsReviewer: "user",
+        sandbox: { type: "readOnly" },
+        activePermissionProfile: null,
+      });
+      return;
+    }
+    case "thread/inject_items":
+      respond(id, {});
+      return;
+    case "thread/compact/start": {
+      const threadId = params.threadId;
+      const turnId = `compact-${serverRequestId++}`;
+      respond(id, {});
+      const item = { type: "contextCompaction", id: `item-${turnId}` };
+      notification("item/started", { threadId, turnId, item, startedAtMs: 1 });
+      notification("item/completed", { threadId, turnId, item: { ...item, startedAtMs: 1, completedAtMs: 2 }, completedAtMs: 2 });
+      notification("turn/completed", { threadId, turn: completedTurn(threadId, turnId) });
+      return;
+    }
+    case "turn/start": {
+      const turnId = `fixture-turn-${++turnIndex}`;
+      const selected = (scenario.turns ?? [])[turnIndex - 1] ?? {};
+      respond(id, {
+        turn: { id: turnId, clientTurnId: null, rootTurnId: null, items: [], status: "inProgress", error: null },
+      });
+      if (selected.crash) {
+        setTimeout(() => process.exit(17), 5);
+        return;
+      }
+      activeTurns.set(params.threadId, { turnId, selected });
+      if (!selected.hang) setTimeout(() => void emitTurn(params.threadId, turnId, selected), 5);
+      return;
+    }
+    case "turn/interrupt": {
+      const active = activeTurns.get(params.threadId);
+      respond(id, {});
+      if (active) {
+        activeTurns.delete(params.threadId);
+        notification("turn/completed", {
+          threadId: params.threadId,
+          turn: completedTurn(params.threadId, active.turnId, "interrupted"),
+        });
+      }
+      return;
+    }
+    default:
+      respondError(id, { code: -32601, message: `Method not found: ${method}` });
+  }
+}
+
+record("meta", {
+  type: "start",
+  args: process.argv.slice(2),
+  codexHome: process.env.CODEX_HOME ?? null,
+  cwd: process.cwd(),
+});
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  while (true) {
+    const newline = buffer.indexOf("\n");
+    if (newline < 0) break;
+    const line = buffer.slice(0, newline);
+    buffer = buffer.slice(newline + 1);
+    if (!line.trim()) continue;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    void handle(message);
+  }
+});
