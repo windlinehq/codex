@@ -310,7 +310,6 @@ async function handle(message) {
     case "thread/compact/start": {
       const threadId = params.threadId;
       const turnId = `compact-${serverRequestId++}`;
-      respond(id, {});
       const compactScenarios = scenario.compactScenarios;
       const compactScenario = Array.isArray(compactScenarios)
         ? compactScenarios[compactIndex] ?? {}
@@ -318,6 +317,26 @@ async function handle(message) {
       compactIndex += 1;
       record("server-result", { kind: "compact-start", threadId, turnId, result: {} });
       activeTurns.set(threadId, { turnId, selected: compactScenario });
+      if (compactScenario.errorBeforeTurnStarted) {
+        notification("error", {
+          threadId,
+          turnId,
+          error: compactScenario.turnError ?? { message: "fixture compaction admission error", codexErrorInfo: "invalidRequest" },
+          willRetry: false,
+        });
+        activeTurns.delete(threadId);
+        setTimeout(() => respond(id, {}), compactScenario.startResponseDelayMs ?? 100);
+        return;
+      }
+      respond(id, {});
+      if (compactScenario.staleErrorBeforeTurnStarted) {
+        notification("error", {
+          threadId,
+          turnId: compactScenario.staleTurnId ?? "fixture-turn-1",
+          error: { message: "stale fixture turn error", codexErrorInfo: "invalidRequest" },
+          willRetry: false,
+        });
+      }
       notification("turn/started", {
         threadId,
         turn: { id: turnId, status: "inProgress", items: [] },

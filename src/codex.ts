@@ -84,6 +84,7 @@ type TurnState = {
 type CompactState = {
   threadId: string;
   turnId?: string;
+  awaitingTurnStart?: boolean;
   sawCompaction: boolean;
   completed: boolean;
   terminal: boolean;
@@ -245,6 +246,7 @@ export class WindlineCodex {
   private models?: ModelInfo[];
   private modelContextWindow = new Map<string, number>();
   private readonly activeTurns = new Map<string, TurnState>();
+  private readonly completedTurnIds = new Map<string, string>();
   private readonly retiredTurns = new Map<string, TurnState>();
   private readonly retiredTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly compacting = new Map<string, CompactState>();
@@ -1141,9 +1143,18 @@ export class WindlineCodex {
     const params = isObject(message.params) ? message.params : undefined;
     if (!params || typeof params.threadId !== "string") return;
     const threadId = params.threadId;
+    const messageTurnId = turnIdFrom(params);
     const state = this.activeTurns.get(threadId) ?? this.retiredTurns.get(threadId);
+    if (message.method === "turn/completed" && messageTurnId && state?.req.handoff) {
+      this.completedTurnIds.delete(threadId);
+      this.completedTurnIds.set(threadId, messageTurnId);
+      if (this.completedTurnIds.size > 256) {
+        const oldestThreadId = this.completedTurnIds.keys().next().value;
+        if (oldestThreadId) this.completedTurnIds.delete(oldestThreadId);
+      }
+    }
     if (state) {
-      const turnId = turnIdFrom(params);
+      const turnId = messageTurnId;
       if (message.method === "turn/started" && turnId) {
         if (!state.turnId || state.turnId === turnId) {
           state.turnId = turnId;
@@ -1164,15 +1175,24 @@ export class WindlineCodex {
     }
     const compact = this.compacting.get(threadId);
     if (compact) {
-      const turnId = turnIdFrom(params);
+      const turnId = messageTurnId;
       if (message.method === "turn/started" && turnId && (!compact.turnId || compact.turnId === turnId)) {
         compact.turnId = turnId;
+        compact.awaitingTurnStart = false;
         if (compact.terminal) compact.interrupt?.();
         else this.onCompactMessage(compact, message, params);
       } else if (compact.turnId && turnId === compact.turnId && !compact.terminal) {
         this.onCompactMessage(compact, message, params);
+      } else if (
+        message.method === "error" && params.willRetry !== true && compact.awaitingTurnStart &&
+        turnId && turnId !== this.completedTurnIds.get(threadId) && !compact.terminal
+      ) {
+        compact.turnId = turnId;
+        compact.awaitingTurnStart = false;
+        this.onCompactMessage(compact, message, params);
       } else if (!compact.turnId && message.method === "turn/completed" && turnId && !compact.terminal) {
         compact.turnId = turnId;
+        compact.awaitingTurnStart = false;
         this.onCompactMessage(compact, message, params);
       }
       if (message.method === "turn/completed" && compact.terminal && turnId === compact.turnId) this.clearRetiredCompact(threadId);
@@ -1376,6 +1396,7 @@ export class WindlineCodex {
         let finished = false;
         const state: CompactState = {
           threadId: record.threadId,
+          awaitingTurnStart: true,
           sawCompaction: false,
           completed: false,
           terminal: false,
@@ -1403,10 +1424,17 @@ export class WindlineCodex {
         try {
           throwIfAborted(opts.signal);
           attempted = true;
-          await rpc.request("thread/compact/start", { threadId: record.threadId }, {
+          const startRequest = rpc.request("thread/compact/start", { threadId: record.threadId }, {
             timeoutMs: Math.min(30_000, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT),
             signal: opts.signal,
           });
+          const startOutcome = await Promise.race([
+            startRequest.then(() => "accepted" as const),
+            done.then(() => "finished" as const),
+          ]);
+          if (startOutcome === "finished" && state.error) throw state.error;
+          if (startOutcome === "finished" && (state.cancelled || opts.signal?.aborted)) throw cancelledError("Native Codex compaction was cancelled.");
+          await startRequest;
           await this.waitCompact(done, Math.min(TURN_TIMEOUT, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT));
           if (opts.signal?.aborted || state.cancelled) throw cancelledError("Native Codex compaction was cancelled.");
           if (state.error) throw state.error;

@@ -555,6 +555,64 @@ describe("windline-codex app-server integration", () => {
     await expectFailedCompactToDropCache("non-retrying-error", { errorNotification: true, hangAfterError: true });
   });
 
+  it("handles native compaction admission errors before turn/started and drops the ambiguous thread", async () => {
+    const harness = await start({
+      scenario: { compact: { errorBeforeTurnStarted: true }, turns: [{}, {}] },
+      pluginConfig: { interactionTimeoutMs: 1_500 },
+    });
+    const sessionId = "session-compact-admission-error";
+    const first = inputMessage("compact-admission-first", "first turn");
+    const initial = await harness.call("run", runRequest({
+      runId: "compact-admission-initial",
+      messages: undefined,
+      handoff: handoff(sessionId, [first], first.id),
+    }));
+    expect(initial.reason).toBe("stop");
+
+    const betweenTurns = handoff(sessionId, [first], first.id) as Record<string, unknown>;
+    delete betweenTurns.input;
+    const attempt = harness.call("compact", { handoff: betweenTurns, model: "gpt-5.2", trigger: "manual" });
+    const outcome = await settleWithin(attempt, 400);
+    expect(outcome.status).toBe("rejected");
+    if (outcome.status !== "rejected") return;
+    expect(outcome.error).toMatchObject({ inferenceError: { code: "provider_error" } });
+
+    const next = entry("compact-admission-next", 2, "user", [{ type: "text", text: "next turn" }]);
+    const resumed = await harness.call("run", runRequest({
+      runId: "compact-admission-next-run",
+      messages: undefined,
+      handoff: handoff(sessionId, [first, next], next.id),
+    }));
+    expect(resumed.reason).toBe("stop");
+    expect(await harness.requests("thread/start")).toHaveLength(2);
+  });
+
+  it("ignores a stale compact admission error from the preceding completed turn", async () => {
+    const harness = await start({ scenario: { compact: { staleErrorBeforeTurnStarted: true }, turns: [{}, {}] } });
+    const sessionId = "session-compact-stale-error";
+    const first = inputMessage("compact-stale-first", "first turn");
+    const initial = await harness.call("run", runRequest({
+      runId: "compact-stale-initial",
+      messages: undefined,
+      handoff: handoff(sessionId, [first], first.id),
+    }));
+    expect(initial.reason).toBe("stop");
+
+    const betweenTurns = handoff(sessionId, [first], first.id) as Record<string, unknown>;
+    delete betweenTurns.input;
+    const compacted = await harness.call("compact", { handoff: betweenTurns, model: "gpt-5.2", trigger: "manual" });
+    expect(compacted.status).toBe("compacted");
+
+    const next = entry("compact-stale-next", 2, "user", [{ type: "text", text: "next turn" }]);
+    const resumed = await harness.call("run", runRequest({
+      runId: "compact-stale-next-run",
+      messages: undefined,
+      handoff: handoff(sessionId, [first, next], next.id),
+    }));
+    expect(resumed.reason).toBe("stop");
+    expect(await harness.requests("thread/start")).toHaveLength(1);
+  });
+
   it("times out native compaction promptly and starts fresh next turn", async () => {
     await expectFailedCompactToDropCache("timeout", { hang: true }, false, { interactionTimeoutMs: 120 });
   });
