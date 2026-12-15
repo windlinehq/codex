@@ -9,6 +9,7 @@ let buffer = "";
 let turnIndex = 0;
 let serverRequestId = 1;
 let threadIndex = 0;
+let compactIndex = 0;
 const activeTurns = new Map();
 const pendingServerRequests = new Map();
 
@@ -138,7 +139,7 @@ async function emitTurn(threadId, turnId, turnScenario) {
     const toolCall = turnScenario.toolCall;
     const result = await request("item/tool/call", {
       threadId,
-      turnId,
+      turnId: toolCall.turnId ?? turnId,
       callId: toolCall.callId ?? `tool-call-${turnId}`,
       namespace: null,
       tool: toolCall.name,
@@ -236,10 +237,12 @@ async function handle(message) {
       });
       return;
     case "model/list": {
-      const pages = scenario.modelPages ?? [
-        { data: [model("gpt-5.2", { isDefault: true })], nextCursor: "page-2" },
-        { data: [model("gpt-5.1")], nextCursor: null },
-      ];
+      const pages = scenario.modelPages ?? (Array.isArray(scenario.models)
+        ? [{ data: scenario.models.map(({ id, ...overrides }) => model(id, overrides)), nextCursor: null }]
+        : [
+          { data: [model("gpt-5.2", { isDefault: true })], nextCursor: "page-2" },
+          { data: [model("gpt-5.1")], nextCursor: null },
+        ]);
       const pageIndex = params.cursor ? Number(String(params.cursor).replace("page-", "")) - 1 : 0;
       respond(id, pages[pageIndex] ?? { data: [], nextCursor: null });
       return;
@@ -287,10 +290,28 @@ async function handle(message) {
       const threadId = params.threadId;
       const turnId = `compact-${serverRequestId++}`;
       respond(id, {});
-      const item = { type: "contextCompaction", id: `item-${turnId}` };
-      notification("item/started", { threadId, turnId, item, startedAtMs: 1 });
-      notification("item/completed", { threadId, turnId, item: { ...item, startedAtMs: 1, completedAtMs: 2 }, completedAtMs: 2 });
-      notification("turn/completed", { threadId, turn: completedTurn(threadId, turnId) });
+      const compactScenarios = scenario.compactScenarios;
+      const compactScenario = Array.isArray(compactScenarios)
+        ? compactScenarios[compactIndex] ?? {}
+        : scenario.compact ?? {};
+      compactIndex += 1;
+      record("server-result", { kind: "compact-start", threadId, turnId, result: {} });
+      activeTurns.set(threadId, { turnId, selected: compactScenario });
+      notification("turn/started", {
+        threadId,
+        turn: { id: turnId, status: "inProgress", items: [] },
+      });
+      if (compactScenario.hang) return;
+      if (compactScenario.contextCompaction !== false) {
+        const item = { type: "contextCompaction", id: `item-${turnId}` };
+        notification("item/started", { threadId, turnId, item, startedAtMs: 1 });
+        notification("item/completed", { threadId, turnId, item: { ...item, startedAtMs: 1, completedAtMs: 2 }, completedAtMs: 2 });
+      }
+      notification("turn/completed", {
+        threadId,
+        turn: completedTurn(threadId, turnId, compactScenario.status ?? "completed", compactScenario.error ?? null),
+      });
+      activeTurns.delete(threadId);
       return;
     }
     case "turn/start": {

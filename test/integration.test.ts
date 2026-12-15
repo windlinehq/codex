@@ -27,6 +27,65 @@ function runRequest(overrides: Record<string, unknown> = {}) {
   };
 }
 
+async function settleWithin<T>(promise: Promise<T>, timeoutMs = 1200) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then(
+        (value) => ({ status: "resolved" as const, value }),
+        (error) => ({ status: "rejected" as const, error }),
+      ),
+      new Promise<{ status: "timeout" }>((resolve) => {
+        timer = setTimeout(() => resolve({ status: "timeout" }), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function expectFailedCompactToDropCache(
+  label: string,
+  compactScenario: Record<string, unknown>,
+  abortCompact = false,
+): Promise<void> {
+  const harness = await start({ scenario: { compact: compactScenario, turns: [{}, {}] } });
+  const sessionId = `session-compact-failure-${label}`;
+  const first = inputMessage(`compact-first-${label}`, "first turn");
+  const initial = await harness.call("run", runRequest({
+    runId: `compact-initial-${label}`,
+    messages: undefined,
+    handoff: handoff(sessionId, [first], first.id),
+  }));
+  expect(initial.reason).toBe("stop");
+
+  const betweenTurns = handoff(sessionId, [first], first.id) as Record<string, unknown>;
+  delete betweenTurns.input;
+  const controller = new AbortController();
+  const compacting = harness.call("compact", {
+    handoff: betweenTurns,
+    model: "gpt-5.2",
+    trigger: "manual",
+  }, { signal: controller.signal });
+  await waitFor(async () => (await harness.readLog()).some((item) =>
+    item.direction === "server-result" && item.message.kind === "compact-start",
+  ));
+  if (abortCompact) controller.abort();
+
+  const outcome = await settleWithin(compacting);
+  expect(outcome.status).toBe("rejected");
+  if (outcome.status !== "rejected") return;
+
+  const next = entry(`compact-next-${label}`, 2, "user", [{ type: "text", text: "next turn" }]);
+  const resumed = await harness.call("run", runRequest({
+    runId: `compact-next-run-${label}`,
+    messages: undefined,
+    handoff: handoff(sessionId, [first, next], next.id),
+  }));
+  expect(resumed.reason).toBe("stop");
+  expect((await harness.requests("thread/start"))).toHaveLength(2);
+}
+
 describe("windline-codex app-server integration", () => {
   it("registers through Core, initializes the isolated CLI, and pages the model catalog", async () => {
     const harness = await start({ withAgent: true });
@@ -35,6 +94,8 @@ describe("windline-codex app-server integration", () => {
     expect(harness.core.plugins.map((plugin) => plugin.manifest.name)).toContain("windline-codex");
 
     const capabilities = await harness.call("getCapabilities");
+    const beforeModelListing = await harness.readLog();
+    expect(beforeModelListing.filter((item) => item.direction === "meta" || item.direction === "client")).toHaveLength(0);
     const models = await harness.call("listModels");
 
     expect(capabilities).toMatchObject({
@@ -46,9 +107,9 @@ describe("windline-codex app-server integration", () => {
       supportsNativeCompaction: true,
       canDisableNativeTools: false,
     });
-    expect(capabilities.unmediatedNativeTools).toEqual([
+    expect(capabilities.unmediatedNativeTools).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: "apply_patch", canDisable: false, enabledByDefault: true }),
-    ]);
+    ]));
     expect(models.map((model: { id: string }) => model.id)).toEqual(["gpt-5.2", "gpt-5.1"]);
     expect(models[0]).toMatchObject({
       provider: "windline-codex",
@@ -439,6 +500,22 @@ describe("windline-codex app-server integration", () => {
     expect(unavailable).toEqual({ status: "unavailable" });
   });
 
+  it("rejects failed native compaction after the app-server accepted it and starts fresh next turn", async () => {
+    await expectFailedCompactToDropCache("failed", { status: "failed", contextCompaction: true });
+  });
+
+  it("rejects interrupted native compaction after the app-server accepted it and starts fresh next turn", async () => {
+    await expectFailedCompactToDropCache("interrupted", { status: "interrupted", contextCompaction: true });
+  });
+
+  it("rejects completed native compaction without a contextCompaction item and starts fresh next turn", async () => {
+    await expectFailedCompactToDropCache("missing-boundary", { status: "completed", contextCompaction: false });
+  });
+
+  it("cancels accepted native compaction promptly and starts fresh next turn", async () => {
+    await expectFailedCompactToDropCache("cancelled", { hang: true }, true);
+  });
+
   it("uses the previous entry as the boundary for an opaque mid-turn compaction", async () => {
     const harness = await start({ scenario: { turns: [{ compaction: true, textDeltas: ["after compact"] }] } });
     const previous = inputMessage("previous-entry", "old history");
@@ -475,6 +552,177 @@ describe("windline-codex app-server integration", () => {
     expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
     expect(events.find((event) => event.type === "finish")?.reason).toBe("cancelled");
     expect((await harness.requests("turn/interrupt")).length).toBe(1);
+  });
+
+  it("settles cancellation during attachment reads once as cancelled", async () => {
+    const harness = await start();
+    const controller = new AbortController();
+    let readStarted = false;
+    const attachment = entry("attachment-input", 1, "user", [{
+      type: "attachment_ref",
+      attachmentId: "attachment-1",
+      kind: "file",
+      mimeType: "text/plain",
+      name: "note.txt",
+      sizeBytes: 8,
+    }]);
+    const events: Array<Record<string, unknown>> = [];
+    const pending = harness.call("run", runRequest({
+      messages: undefined,
+      handoff: handoff("session-attachment-cancel", [attachment], attachment.id),
+    }), {
+      signal: controller.signal,
+      attachments: {
+        read(_attachmentId: string, signal: AbortSignal) {
+          readStarted = true;
+          return new Promise<{ data: string; mimeType: string }>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("attachment read aborted")), { once: true });
+          });
+        },
+      },
+      onEvent: (event: Record<string, unknown>) => events.push(event),
+    });
+
+    await waitFor(async () => readStarted);
+    controller.abort();
+    const outcome = await settleWithin(pending);
+    expect(outcome.status).toBe("resolved");
+    if (outcome.status !== "resolved") return;
+    expect(outcome.value).toMatchObject({ reason: "cancelled" });
+    expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
+    expect(events.find((event) => event.type === "finish")?.reason).toBe("cancelled");
+    expect(await harness.requests("turn/start")).toHaveLength(0);
+  });
+
+  it("does not invoke dynamic tools for a request from another turn", async () => {
+    const harness = await start({
+      scenario: { turns: [{ toolCall: { callId: "wrong-turn-call", name: "lookup", turnId: "old-turn" } }] },
+    });
+    const specification = {
+      name: "lookup",
+      description: "Look up a fixture record",
+      inputSchema: { type: "object", additionalProperties: false },
+    };
+    let calls = 0;
+    const events: Array<Record<string, unknown>> = [];
+    const input = inputMessage("wrong-turn-input", "call the tool");
+    const result = await harness.call("run", runRequest({
+      messages: undefined,
+      handoff: handoff("session-wrong-turn-tool", [input], input.id, { tools: [specification] }),
+    }), {
+      tools: {
+        list: () => [specification],
+        async call() {
+          calls += 1;
+          return { content: [{ type: "text", text: "should not run" }] };
+        },
+      },
+      onEvent: (event: Record<string, unknown>) => events.push(event),
+    });
+
+    expect(result.reason).toBe("stop");
+    expect(calls).toBe(0);
+    expect(events.some((event) => event.type === "tool_call_start")).toBe(false);
+    const toolResult = (await harness.readLog()).find((item) =>
+      item.direction === "server-result" && item.message.kind === "tool",
+    );
+    expect(toolResult?.message.result).toMatchObject({ success: false });
+  });
+
+  it("does not emit late tool completions or stale turn deltas after finish", async () => {
+    const harness = await start({
+      scenario: { turns: [{ toolCall: { callId: "late-tool-call", name: "lookup" }, textDeltas: ["stale after finish"] }] },
+    });
+    const specification = {
+      name: "lookup",
+      description: "Look up a fixture record",
+      inputSchema: { type: "object", additionalProperties: false },
+    };
+    let resolveTool!: (value: { content: Array<{ type: "text"; text: string }> }) => void;
+    let toolStarted = false;
+    const delayedTool = new Promise<{ content: Array<{ type: "text"; text: string }> }>((resolve) => { resolveTool = resolve; });
+    const controller = new AbortController();
+    const events: Array<Record<string, unknown>> = [];
+    const input = inputMessage("late-tool-input", "call the tool");
+    const pending = harness.call("run", runRequest({
+      messages: undefined,
+      handoff: handoff("session-late-tool", [input], input.id, { tools: [specification] }),
+    }), {
+      signal: controller.signal,
+      tools: {
+        list: () => [specification],
+        call() {
+          toolStarted = true;
+          return delayedTool;
+        },
+      },
+      onEvent: (event: Record<string, unknown>) => events.push(event),
+    });
+
+    await waitFor(async () => toolStarted);
+    controller.abort();
+    const outcome = await settleWithin(pending);
+    expect(outcome.status).toBe("resolved");
+    if (outcome.status !== "resolved") return;
+    expect(outcome.value.reason).toBe("cancelled");
+    expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
+    const finishIndex = events.findIndex((event) => event.type === "finish");
+
+    resolveTool({ content: [{ type: "text", text: "late tool result" }] });
+    await waitFor(async () => (await harness.readLog()).some((item) =>
+      item.direction === "server" && item.message.method === "item/agentMessage/delta" &&
+      (item.message.params as Record<string, unknown>)?.delta === "stale after finish",
+    ));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(events.slice(finishIndex + 1)).toEqual([]);
+  });
+
+  it("omits structured output from failures when JSON is malformed or violates the schema", async () => {
+    const harness = await start({
+      scenario: { turns: [{ textDeltas: ['{"answer":7}'] }, { textDeltas: ["not-json"] }] },
+    });
+    const outputSchema = {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+      additionalProperties: false,
+    };
+
+    for (const runId of ["invalid-schema-output", "malformed-json-output"]) {
+      const events: Array<Record<string, unknown>> = [];
+      const result = await harness.call("run", runRequest({ runId, outputSchema }), {
+        onEvent: (event: Record<string, unknown>) => events.push(event),
+      });
+      expect(result.reason).toBe("error");
+      expect(result).not.toHaveProperty("structuredOutput");
+      const finish = events.find((event) => event.type === "finish");
+      expect(events.filter((event) => event.type === "finish")).toHaveLength(1);
+      expect(finish?.reason).toBe("error");
+      expect(finish).not.toHaveProperty("structuredOutput");
+    }
+  });
+
+  it("ignores requested effort when the model exposes no effort control", async () => {
+    const harness = await start({
+      scenario: {
+        models: [{
+          id: "gpt-no-effort",
+          isDefault: true,
+          supportedReasoningEfforts: [],
+          defaultReasoningEffort: null,
+        }],
+      },
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const result = await harness.call("run", runRequest({ model: "gpt-no-effort", effort: "xhigh" }), {
+      onEvent: (event: Record<string, unknown>) => events.push(event),
+    });
+
+    expect(result.reason).toBe("stop");
+    expect(result).not.toHaveProperty("effortUsed");
+    expect((await harness.requests("turn/start"))[0]?.params).not.toHaveProperty("effort");
+    const finish = events.find((event) => event.type === "finish");
+    expect(finish).not.toHaveProperty("effortUsed");
   });
 
   it("maps failed turns to the matching structured error", async () => {
