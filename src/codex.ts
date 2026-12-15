@@ -31,6 +31,7 @@ import { SessionCache, canResume, missedHistory, type SessionRecord } from "./se
 import { historyItems, turnInput } from "./handoff.js";
 import { asInferenceError, InferencePluginError } from "./errors.js";
 import { CodexAppServer, type RpcMessage } from "./rpc.js";
+import { nativeToolCapabilities, nativeToolResult } from "./native.js";
 
 const PROVIDER = "windline-codex";
 const DEFAULT_INTERACTION_TIMEOUT = 60_000;
@@ -189,6 +190,8 @@ export class WindlineCodex {
   private authSecretHash = "";
   private authSecretValue?: string;
   private authReady = false;
+  private authPromise?: Promise<void>;
+  private apiKeyLoginAttempted = false;
   private models?: ModelInfo[];
   private modelContextWindow = new Map<string, number>();
   private readonly activeTurns = new Map<string, TurnState>();
@@ -245,6 +248,9 @@ export class WindlineCodex {
     await this.ensurePrivateDirectory(sessionRoot);
     await this.ensurePrivateDirectory(codexHome);
     await this.ensurePrivateDirectory(scratch);
+    const processHome = join(sessionRoot, "process-home");
+    await this.ensurePrivateDirectory(processHome);
+    const hasApiKey = Boolean(this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret);
     const configHandle = await open(join(codexHome, "config.toml"),
       fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
     try {
@@ -255,9 +261,20 @@ export class WindlineCodex {
       "model_auto_compact_token_limit = 2147483647",
       "web_search = \"disabled\"",
       "check_for_update_on_startup = false",
+      ...(hasApiKey ? ['cli_auth_credentials_store = "ephemeral"'] : []),
+      "[memories]",
+      "generate_memories = false",
+      "use_memories = false",
+      "dedicated_tools = false",
+      "[skills]",
+      "include_instructions = false",
+      "[skills.bundled]",
+      "enabled = false",
       "[features]",
       "shell_tool = false",
       "multi_agent_v2 = false",
+      "hooks = false",
+      "plugin_hooks = false",
       "[tools.experimental_request_user_input]",
       "enabled = false",
       "[tools.update_plan]",
@@ -270,14 +287,11 @@ export class WindlineCodex {
     } finally {
       await configHandle.close();
     }
-    const apiKey = await this.readApiKey();
-    this.authSecretHash = apiKey ? hash(apiKey) : "";
-    this.authSecretValue = apiKey;
     this.rpc = new CodexAppServer(
       this.config.codexPath || "codex",
       codexHome,
+      processHome,
       resolve(context.dataDir),
-      apiKey,
       this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT,
     );
     this.rpc.onMessage((message) => this.onRpcMessage(message));
@@ -295,10 +309,19 @@ export class WindlineCodex {
   }
 
   private async readApiKey(): Promise<string | undefined> {
-    if (this.config.apiKey) return this.config.apiKey;
+    if (this.authSecretValue !== undefined) return this.authSecretValue;
+    if (this.config.apiKey) {
+      this.authSecretValue = this.config.apiKey;
+      this.authSecretHash = hash(this.authSecretValue);
+      return this.authSecretValue;
+    }
     if (this.config.apiKeyEnv) {
       const value = process.env[this.config.apiKeyEnv];
-      if (value) return value;
+      if (value) {
+        this.authSecretValue = value;
+        this.authSecretHash = hash(value);
+        return value;
+      }
       throw new InferencePluginError("auth", `The configured API key environment variable is unavailable: ${this.config.apiKeyEnv}.`);
     }
     if (this.config.apiKeySecret) {
@@ -306,7 +329,11 @@ export class WindlineCodex {
       for (const provider of providers) {
         try {
           const result = await this.context!.scopes.call("secret@1", provider, "get", { id: this.config.apiKeySecret }) as { value?: unknown };
-          if (typeof result?.value === "string" && result.value.length) return result.value;
+          if (typeof result?.value === "string" && result.value.length) {
+            this.authSecretValue = result.value;
+            this.authSecretHash = hash(result.value);
+            return result.value;
+          }
         } catch { /* Try other configured secret providers; failure remains closed without a key. */ }
       }
       throw new InferencePluginError("auth", "The configured Codex API key secret could not be read.");
@@ -323,19 +350,42 @@ export class WindlineCodex {
 
   private async ensureAuth(force = false): Promise<void> {
     if (this.authReady && !force) return;
-    const response = await this.rpc!.request<Record<string, unknown>>("account/read", { refreshToken: false });
+    if (this.authPromise) return this.authPromise;
+    const authentication = this.authenticate();
+    this.authPromise = authentication;
+    try { await authentication; }
+    finally { if (this.authPromise === authentication) this.authPromise = undefined; }
+  }
+
+  private async authenticate(): Promise<void> {
+    const rpc = this.rpc;
+    if (!rpc) throw new InferencePluginError("provider_unavailable", "Windline Codex is not initialized.", true);
+    let apiKey: string | undefined;
+    if (this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret) {
+      apiKey = await this.readApiKey();
+      if (!this.apiKeyLoginAttempted) {
+        this.apiKeyLoginAttempted = true;
+        try {
+          await rpc.request("account/login/start", { type: "apiKey", apiKey });
+        } catch (error) {
+          if (error instanceof InferencePluginError && error.inferenceError.code === "provider_unavailable") throw error;
+          throw new InferencePluginError("auth", "Codex API key authentication failed.");
+        }
+      }
+    }
+    const response = await rpc.request<Record<string, unknown>>("account/read", { refreshToken: false });
     const account = isObject(response.account) ? response.account : undefined;
     if (response.requiresOpenaiAuth === true && !account) throw new InferencePluginError("auth", "Codex is not authenticated in Windline's isolated Codex home.");
-    const user = typeof response.userId === "string" ? response.userId : "";
-    const accountId = account && typeof account.accountId === "string" ? account.accountId : "";
-    const authMode = account && typeof account.type === "string" ? account.type : (this.config.apiKey || this.config.apiKeySecret || this.config.apiKeyEnv ? "apiKey" : "codex-home");
-    this.authFingerprint = hash(stable({ authMode, user, accountId, key: this.authSecretHash }));
+    const userId = typeof response.userId === "string" ? response.userId : "";
+    const email = account && typeof account.email === "string" ? account.email : "";
+    const workspaceName = account && typeof account.workspaceName === "string" ? account.workspaceName : "";
+    const authMode = account && typeof account.type === "string" ? account.type : (apiKey ? "apiKey" : "codex-home");
+    this.authFingerprint = hash(stable({ authMode, userId, email, workspaceName, key: this.authSecretHash }));
     this.authReady = true;
   }
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requirePermission(call, inferencePermissions.modelsRead);
-    await this.ensureServer();
     return {
       provider: PROVIDER,
       label: "Codex CLI",
@@ -345,7 +395,7 @@ export class WindlineCodex {
       supportsImages: true,
       canDisableNativeTools: false,
       nativeToolsDisabled: false,
-      unmediatedNativeTools: [{ name: "apply_patch", description: "Codex file change tool may remain enabled for supported models.", canDisable: false, enabledByDefault: true }],
+      unmediatedNativeTools: nativeToolCapabilities(),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
       supportsNativeCompaction: true,
@@ -554,6 +604,7 @@ export class WindlineCodex {
               approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
               approvalsReviewer: "user",
               sandbox: this.sandboxFor(req.allowNativeTools === true),
+              config: this.codexConfigOverrides(),
             });
             threadId = this.threadIdFrom(response, record.threadId);
             imported = missedHistory(record, handoff);
@@ -682,22 +733,34 @@ export class WindlineCodex {
       approvalsReviewer: "user",
       sandbox: this.sandboxFor(allowNative),
       ...(req.systemPrompt ? { baseInstructions: req.systemPrompt } : {}),
-      config: {
-        "project_doc_max_bytes": 0,
-        "model_auto_compact_token_limit": 2147483647,
-        "web_search": "disabled",
-        "features.shell_tool": false,
-        "features.multi_agent_v2": false,
-        "tools.experimental_request_user_input.enabled": false,
-        "tools.update_plan.enabled": false,
-        "features.view_image": false,
-        "agents.enabled": false,
-      },
+      config: this.codexConfigOverrides(),
     };
     if (tools.length) {
       params.dynamicTools = tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, inputSchema: tool.inputSchema }));
     }
     return params;
+  }
+
+  private codexConfigOverrides(): Record<string, unknown> {
+    return {
+      "project_doc_max_bytes": 0,
+      "project_doc_fallback_filenames": [],
+      "model_auto_compact_token_limit": 2147483647,
+      "web_search": "disabled",
+      "skills.include_instructions": false,
+      "skills.bundled.enabled": false,
+      "memories.generate_memories": false,
+      "memories.use_memories": false,
+      "memories.dedicated_tools": false,
+      "features.shell_tool": false,
+      "features.multi_agent_v2": false,
+      "features.view_image": false,
+      "features.hooks": false,
+      "features.plugin_hooks": false,
+      "tools.experimental_request_user_input.enabled": false,
+      "tools.update_plan.enabled": false,
+      "agents.enabled": false,
+    };
   }
 
   private async runOneShot(
@@ -867,6 +930,12 @@ export class WindlineCodex {
   private onRpcMessage(message: RpcMessage): void {
     if (message.method === "$process/error") {
       const failure = new InferencePluginError("provider_unavailable", "Codex app-server process failed.", true);
+      this.authReady = false;
+      this.authFingerprint = "unknown";
+      this.authPromise = undefined;
+      this.apiKeyLoginAttempted = false;
+      this.models = undefined;
+      this.modelContextWindow.clear();
       for (const state of this.activeTurns.values()) {
         state.error = failure;
         state.complete({ status: "failed" });
@@ -880,6 +949,7 @@ export class WindlineCodex {
     if (message.method === "account/updated") {
       this.authReady = false;
       this.models = undefined;
+      this.modelContextWindow.clear();
       void this.ensureAuth(true).catch(() => {});
       return;
     }
@@ -959,13 +1029,12 @@ export class WindlineCodex {
       safeCallback(state.opts.onEvent, { type: "compaction", report });
     }
     if (isNativeTool(item)) {
-      const resultText = item.result ?? item.stdout ?? item.stderr ?? item.error;
       safeCallback(state.opts.onEvent, {
         type: "tool_call_end",
         callId: String(item.id ?? "unknown"),
         name: nativeToolName(item),
         mediation: "native",
-        result: { content: typeof resultText === "string" ? [{ type: "text", text: resultText }] : [] },
+        result: nativeToolResult(item),
       });
     }
   }

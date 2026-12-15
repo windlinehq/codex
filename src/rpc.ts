@@ -27,14 +27,15 @@ export class CodexAppServer {
   private initialized = false;
   private startPromise?: Promise<void>;
   private lineReader?: ReturnType<typeof createInterface>;
+  private readonly retiring = new Set<Promise<void>>();
   private readonly listeners = new Set<(message: RpcMessage) => void>();
   private readonly serverRequestListeners = new Set<(message: RpcMessage) => Promise<unknown> | unknown>();
 
   constructor(
     private readonly codexPath: string,
     private readonly codexHome: string,
+    private readonly processHome: string,
     private readonly cwd: string,
-    private readonly apiKey?: string,
     private readonly interactionTimeoutMs = 60_000,
   ) {}
 
@@ -59,31 +60,50 @@ export class CodexAppServer {
   private async startProcess(): Promise<void> {
     if (this.child && !this.failure) return;
     if (this.closing) throw new InferencePluginError("provider_unavailable", "Codex app-server is shutting down.", true);
+    await Promise.all(this.retiring);
     this.failure = undefined;
     const allowedEnv: Record<string, string> = {};
-    for (const key of ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR", "LANG", "LC_ALL"]) {
+    for (const key of ["PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR", "LANG", "LC_ALL"]) {
       const value = process.env[key];
       if (value) allowedEnv[key] = value;
     }
+    allowedEnv.HOME = this.processHome;
+    allowedEnv.USERPROFILE = this.processHome;
     allowedEnv.CODEX_HOME = this.codexHome;
-    if (this.apiKey) allowedEnv.OPENAI_API_KEY = this.apiKey;
-    const child = spawn(this.codexPath, ["app-server", "--listen", "stdio://"], {
-      cwd: this.cwd,
-      env: allowedEnv,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(this.codexPath, ["app-server", "--listen", "stdio://"], {
+        cwd: this.cwd,
+        env: allowedEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch {
+      throw new InferencePluginError("provider_unavailable", "Codex app-server could not be started.", true);
+    }
     this.child = child;
-    this.lineReader = createInterface({ input: child.stdout });
-    this.lineReader.on("line", (line) => this.readLine(line));
+    const reader = createInterface({ input: child.stdout });
+    this.lineReader = reader;
+    reader.on("line", (line) => this.readLine(line, child));
+    reader.on("close", () => {
+      if (this.child === child && !this.closing && !this.failure) {
+        this.fail(new Error("Codex app-server closed its output stream."), child);
+      }
+    });
     child.stderr.on("data", () => {});
-    child.stdin.on("error", (error) => this.fail(error));
-    child.on("error", (error) => this.fail(error));
+    child.stdin.on("error", (error) => this.fail(error, child));
+    child.stdin.on("close", () => this.fail(new Error("Codex app-server closed stdin."), child));
+    child.on("error", (error) => this.fail(error, child));
     child.on("exit", (code, signal) => {
-      if (!this.closing) this.fail(new Error(`Codex app-server exited (${signal ?? code ?? "unknown"}).`));
-      this.lineReader?.close();
-      this.child = undefined;
-      this.initialized = false;
+      if (this.child !== child) return;
+      if (!this.closing && !this.failure) {
+        this.fail(new Error(`Codex app-server exited (${signal ?? code ?? "unknown"}).`), child);
+      } else {
+        this.child = undefined;
+        this.lineReader = undefined;
+        this.initialized = false;
+      }
+      reader.close();
     });
     try {
       await this.request("initialize", {
@@ -91,6 +111,7 @@ export class CodexAppServer {
         capabilities: { experimentalApi: true },
       });
       this.notify("initialized");
+      if (this.child !== child || this.failure) throw new InferencePluginError("provider_unavailable", "Codex app-server process failed.", true);
       this.initialized = true;
     } catch (error) {
       await this.close().catch(() => {});
@@ -115,7 +136,7 @@ export class CodexAppServer {
         this.pending.delete(id);
         clearTimeout(timer);
         cleanup();
-        reject(new InferencePluginError("cancelled", `Codex app-server request was cancelled: ${method}.`));
+        reject(new InferencePluginError("cancelled", `Codex request was cancelled: ${method}.`));
       } : undefined;
       const cleanup = () => options.signal?.removeEventListener("abort", abort!);
       if (abort) options.signal!.addEventListener("abort", abort, { once: true });
@@ -127,15 +148,7 @@ export class CodexAppServer {
         ...(abort ? { abort } : {}),
       });
     });
-    try {
-      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
-    } catch (error) {
-      const pending = this.pending.get(id);
-      if (pending) {
-        this.pending.delete(id);
-        pending.reject(error);
-      }
-    }
+    this.write(child, { id, method, params });
     return promise;
   }
 
@@ -143,47 +156,60 @@ export class CodexAppServer {
     const child = this.child;
     if (!child || this.failure) return;
     const message = params === undefined ? { method } : { method, params };
-    child.stdin.write(`${JSON.stringify(message)}\n`);
+    this.write(child, message);
   }
 
   async reply(id: string | number, result: unknown): Promise<void> {
-    this.child?.stdin.write(`${JSON.stringify({ id, result })}\n`);
+    const child = this.child;
+    if (child) this.write(child, { id, result });
   }
 
   async reject(id: string | number, code: number, message: string): Promise<void> {
-    this.child?.stdin.write(`${JSON.stringify({ id, error: { code, message } })}\n`);
+    const child = this.child;
+    if (child) this.write(child, { id, error: { code, message } });
   }
 
   async close(): Promise<void> {
-    const child = this.child;
-    if (!child) return;
     this.closing = true;
-    for (const [id, pending] of this.pending) {
-      this.pending.delete(id);
-      pending.reject(new InferencePluginError("cancelled", "Codex app-server was unloaded."));
+    const child = this.child;
+    if (!child) {
+      this.closing = false;
+      return;
     }
+    this.rejectPending(new InferencePluginError("cancelled", "Codex app-server was unloaded."));
     this.lineReader?.close();
-    child.stdin.end();
+    try { child.stdin.end(); } catch { /* The process may already have closed stdin. */ }
     const exited = new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) return resolve();
       child.once("exit", () => resolve());
-      setTimeout(() => resolve(), 1_000).unref();
+      setTimeout(resolve, 1_000).unref();
     });
     await exited;
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) await this.retire(child);
+    if (this.child === child) {
+      this.child = undefined;
+      this.lineReader = undefined;
     }
-    this.child = undefined;
     this.initialized = false;
     this.closing = false;
   }
 
-  private readLine(line: string): void {
+  private write(child: ChildProcessWithoutNullStreams, message: Record<string, unknown>): void {
+    if (this.child !== child || this.failure) return;
+    try {
+      child.stdin.write(`${JSON.stringify(message)}\n`, (error) => {
+        if (error) this.fail(error, child);
+      });
+    } catch (error) {
+      this.fail(error instanceof Error ? error : new Error("Codex app-server stdin failed."), child);
+    }
+  }
+
+  private readLine(line: string, child: ChildProcessWithoutNullStreams): void {
+    if (this.child !== child || this.failure) return;
     let message: RpcMessage;
     try { message = JSON.parse(line) as RpcMessage; } catch {
-      this.fail(new Error("Codex app-server returned invalid JSON."));
+      this.fail(new Error("Codex app-server returned invalid JSON."), child);
       return;
     }
     if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
@@ -191,15 +217,18 @@ export class CodexAppServer {
       if (!pending) return;
       this.pending.delete(message.id);
       if (message.error) {
-        const code = message.error.code;
         const data = message.error.data as { reason?: unknown } | undefined;
-        const text = data?.reason === "serverShuttingDown" ? "Codex app-server is shutting down." : (message.error.message ?? "Codex app-server request failed.");
-        pending.reject(new InferencePluginError("provider_error", text, false, String(code ?? "rpc_error")));
+        if (data?.reason === "serverShuttingDown") {
+          pending.reject(new InferencePluginError("provider_unavailable", "Codex app-server is shutting down.", true));
+          this.fail(new Error("Codex app-server is shutting down."), child);
+          return;
+        }
+        pending.reject(new InferencePluginError("provider_error", "Codex app-server request failed.", false, String(message.error.code ?? "rpc_error")));
       } else pending.resolve(message.result);
       return;
     }
     if (message.method && message.id !== undefined) {
-      void this.handleServerRequest(message);
+      void this.handleServerRequest(message, child);
       return;
     }
     for (const listener of [...this.listeners]) {
@@ -207,26 +236,48 @@ export class CodexAppServer {
     }
   }
 
-  private async handleServerRequest(message: RpcMessage): Promise<void> {
+  private async handleServerRequest(message: RpcMessage, child: ChildProcessWithoutNullStreams): Promise<void> {
     const id = message.id!;
     try {
       const handler = [...this.serverRequestListeners].at(-1);
       const result = handler ? await handler(message) : undefined;
-      await this.reply(id, result ?? {});
+      if (this.child === child && !this.failure) this.write(child, { id, result: result ?? {} });
     } catch {
-      await this.reject(id, -32603, "Request declined by Windline.");
+      if (this.child === child && !this.failure) this.write(child, { id, error: { code: -32603, message: "Request declined by Windline." } });
     }
   }
 
-  private fail(error: Error): void {
-    if (this.failure || this.closing) return;
+  private fail(error: Error, child = this.child): void {
+    if (!child || this.child !== child || this.failure || this.closing) return;
     this.failure = error;
+    this.child = undefined;
+    this.lineReader?.close();
+    this.lineReader = undefined;
+    this.initialized = false;
+    this.rejectPending(new InferencePluginError("provider_unavailable", "Codex app-server process failed.", true));
+    for (const listener of [...this.listeners]) {
+      try { listener({ method: "$process/error" }); } catch { /* ignore */ }
+    }
+    const retirement = this.retire(child);
+    this.retiring.add(retirement);
+    void retirement.finally(() => this.retiring.delete(retirement));
+  }
+
+  private rejectPending(error: unknown): void {
     for (const [id, pending] of this.pending) {
       this.pending.delete(id);
-      pending.reject(new InferencePluginError("provider_unavailable", "Codex app-server process failed.", true));
+      pending.reject(error);
     }
-    for (const listener of [...this.listeners]) {
-      try { listener({ method: "$process/error", params: { message: error.message } }); } catch { /* ignore */ }
+  }
+
+  private async retire(child: ChildProcessWithoutNullStreams): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    try { child.kill("SIGTERM"); } catch { /* Continue to the forced-stop check. */ }
+    await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 250))]);
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch { /* The child may have exited during retirement. */ }
+      await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 250))]);
     }
   }
 }
