@@ -1,5 +1,6 @@
 {
   "name": "windline-codex",
+  "shortname": "codex",
   "entry": "src/index.ts",
   "provides": ["inference@1"],
   "want": ["secret@1"],
