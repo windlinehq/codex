@@ -1,11 +1,139 @@
 # @windline/codex
 
-`windline-codex` provides Windline's `inference@1` scope through the Codex CLI app-server. The plugin keeps its Codex home and rebuildable thread cache under its plugin data directory.
+`windline-codex` provides Windline's `inference@1` scope through the Codex CLI app-server. Its app-server process uses an isolated Codex home and keeps a rebuildable thread cache under the plugin data directory.
 
-The package is private and installs as a Windline plugin by placing this folder in the Windline plugins directory. `codexPath` overrides the executable; it defaults to `codex`. Authentication can use `apiKey`, `apiKeyEnv` (the name of an environment variable), or `apiKeySecret`. Without one of those settings, authenticate the isolated Codex home at `data/windline-codex/sessions/codex-home` using the Codex login flow. The adapter never reads the user's default Codex home and only passes an explicitly configured API key to the child process.
+## Local setup
 
-The default sandbox is read-only. Native Codex tools are disabled where the CLI allows it and any native tools that remain are reported in provider capabilities. Running an unmediated native tool requires both `allowNativeTools: true` on the call and an `inference.native_tools.use` permission grant.
+This checkout expects the sibling repositories at `../core` and `../agent`. Build the SDK before installing the plugins:
 
-The plugin needs explicit grants for `inference.models.read`, `inference.run`, and `inference.providers.windline-codex.run`. Declaring these in the manifest would not grant them.
+```sh
+(cd ../core && bun install && bun run build:sdk)
+(cd ../agent && bun install)
+bun install
+```
 
-Windline tools are bridged through Codex app-server's experimental `dynamicTools` support. Changing tool definitions starts a fresh Codex thread. The current app-server protocol has no per-turn `maxOutputTokens` option, so requests that set it return `invalid_request` rather than silently ignoring the limit.
+For a local Core home, copy each plugin's manifest and source into a plugin directory and link its installed dependencies. Run these commands from this repository root:
+
+```sh
+export WINDLINE_HOME="$(mktemp -d)"
+mkdir -p "$WINDLINE_HOME/plugins/windline-agent" "$WINDLINE_HOME/plugins/windline-codex"
+cp -R ../agent/windline.json ../agent/src "$WINDLINE_HOME/plugins/windline-agent/"
+cp -R windline.json src "$WINDLINE_HOME/plugins/windline-codex/"
+ln -s "$(cd ../agent && pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agent/node_modules"
+ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-codex/node_modules"
+```
+
+The plugin folders must be directories because Core discovers plugins from `plugins/`. The dependency links let these copied plugin folders use the packages installed in the sibling checkouts.
+
+## Configuration and login
+
+Write this to `$WINDLINE_HOME/config.toml` to enable the native-tool path. The two native-tool settings are opt-ins; keep them unset or `false` to leave native tools disabled. The provider's default sandbox is read-only.
+
+```sh
+cat > "$WINDLINE_HOME/config.toml" <<'TOML'
+[windline-agent]
+allowUnmediatedNativeTools = true
+
+[windline-codex]
+codexPath = "codex"
+allowNativeTools = true
+nativeSandbox = "read-only"
+TOML
+```
+
+Check the copied manifests and config with Core:
+
+```sh
+bun ../core/bin/windline.ts config validate
+bun ../core/bin/windline.ts plugin list
+```
+
+For interactive Codex login, use the plugin's isolated home:
+
+```sh
+mkdir -p "$WINDLINE_HOME/data/windline-codex/sessions/codex-home"
+CODEX_HOME="$WINDLINE_HOME/data/windline-codex/sessions/codex-home" codex login
+```
+
+The adapter launches the app-server with `CODEX_HOME` set to that directory and filters the child environment. It does not use the host's default Codex home. Headless setups can instead set `apiKeyEnv` to the name of an environment variable, use `apiKey`, or configure `apiKeySecret`; the API key value is passed to the child process and is not written into the app-server request log.
+
+## Permissions for an agent turn
+
+Core checks permissions at call time. Plugin manifest declarations do not grant permissions. For the full `agent@1` to `inference@1` path, grant the session owner:
+
+| Permission | Use |
+| --- | --- |
+| `agent.projects.write` | Create the project for the session. |
+| `agent.sessions.create` | Create the session with a delegated user identity. |
+| `inference.run` | Run a model turn. |
+| `inference.native_tools.use` | Required only when native tools are enabled for the turn. |
+| `inference.models.read` | Required when that user asks the agent to list models. |
+
+Attach `plugin:windline-agent` to a service user with these permissions:
+
+```text
+agent.projects.write
+agent.sessions.create
+inference.models.read
+inference.run
+inference.providers.windline-codex.run
+```
+
+Also grant `inference.native_tools.use` to that service user when native tools are enabled. Core checks the agent principal while the agent checks delegated project and session permissions, and `windline-codex` checks the calling agent principal for model access and provider runs.
+
+The principal that calls `agent@1` also participates in inference permission checks. Attach it to the session owner's user or grant its attached user `inference.run` and, for native turns, `inference.native_tools.use`. Model listing through that caller also requires `inference.models.read`. The end-to-end fixture attaches its caller principal to the session owner and grants the above permissions through Core's host permission API.
+
+After attaching `plugin:windline-agent` to its service user, verify the grants through Core's host permission API. These checks use the same principal identities the plugins see:
+
+```ts
+const owner = core.permissions.createUser("agent-session-owner");
+const service = core.permissions.createUser("windline-agent-service");
+core.permissions.attachPrincipal("plugin:windline-agent", service.id);
+core.permissions.attachPrincipal("plugin:agent-caller", owner.id);
+
+const ownerChecks = [
+  "agent.projects.write",
+  "agent.sessions.create",
+  "inference.run",
+  "inference.native_tools.use",
+];
+const agentChecks = [
+  "agent.projects.write",
+  "agent.sessions.create",
+  "inference.models.read",
+  "inference.run",
+  "inference.providers.windline-codex.run",
+  "inference.native_tools.use",
+];
+
+for (const permission of ownerChecks) {
+  core.permissions.grantUserPermission(owner.id, permission);
+  if (!core.permissions.check({ permission, userId: owner.id }).allowed) throw new Error(`Missing ${permission}`);
+}
+for (const permission of agentChecks) {
+  core.permissions.grantUserPermission(service.id, permission);
+  if (!core.permissions.check({ permission, principal: "plugin:windline-agent" }).allowed) throw new Error(`Missing ${permission}`);
+}
+```
+
+The native permission entries are required for the example config above. Add `inference.models.read` to the owner list when the owner uses delegated model listing. If the calling principal is attached to a separate user, give that user `inference.run` and `inference.native_tools.use` too.
+
+Before enabling native tools, verify the relevant `core.permissions.check(...)` calls return `allowed: true` for the owner and the attached `plugin:windline-agent` principal. A native run requires all of these gates: `windline-agent.allowUnmediatedNativeTools = true`, `windline-codex.allowNativeTools = true`, and `inference.native_tools.use` for both the session owner and `plugin:windline-agent`. The provider sandbox defaults to read-only; `workspace-write` is available only as an explicit provider setting.
+
+## Tests
+
+Build the sibling SDK first, then run the Codex plugin tests and typecheck:
+
+```sh
+(cd ../core && bun run build:sdk)
+bun test
+bun run typecheck
+```
+
+The agent end-to-end test runs Core, the sibling `windline-agent`, this plugin, and the committed fake Codex app-server. It checks a completed agent turn, the isolated Codex home, the read-only sandbox, default-deny behavior, and the config and permission gates. It does not need Codex login or make paid calls. The optional `test/live.test.ts` case runs when a Codex CLI is found; it uses a local mock Responses API and checks that no Authorization header is sent.
+
+## Limitations
+
+Windline tools are bridged through Codex app-server's experimental `dynamicTools` support. Changing tool definitions starts a fresh Codex thread. Codex may still expose unmediated native tools such as `apply_patch` and `tool_search`; the provider reports them and cannot disable them in all supported configurations. Native tools require the explicit opt-ins and grants above. `nativeSandbox` limits Codex execution but does not route native tools through Windline's `tools@1` mediation.
+
+The current app-server protocol has no per-turn `maxOutputTokens` option. Requests that set it return `invalid_request` rather than silently ignoring the limit.
