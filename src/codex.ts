@@ -793,7 +793,6 @@ export class WindlineCodex {
               model: req.model,
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
               ...(requestedEffort ? { effort: requestedEffort } : {}),
-              served: [...new Set([...record.served, runId])],
             });
           } else {
             await this.cache!.set(sessionId, {
@@ -803,7 +802,7 @@ export class WindlineCodex {
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
               ...(requestedEffort ? { effort: requestedEffort } : {}),
               seen: imported.map((entry) => ({ id: entry.id, hash: entry.hash })),
-              served: [runId],
+              served: [],
               compactions: [],
             });
           }
@@ -1084,7 +1083,7 @@ export class WindlineCodex {
       const sessionId = req.handoff.sessionId;
       const record = await this.cache!.get(sessionId);
       if (record) {
-        if (turn.status === "completed" && !cancelled && !state.failed) {
+        if (result.reason === "stop") {
           const currentEntries = req.handoff.entries;
           const reports = [...record.compactions, ...state.compactions];
           await this.cache!.set(sessionId, {

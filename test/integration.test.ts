@@ -904,6 +904,35 @@ describe("windline-codex app-server integration", () => {
     }
   });
 
+  it("drops native session reuse when a completed handoff turn fails output schema validation", async () => {
+    const harness = await start({ scenario: { turns: [{ textDeltas: ['{"answer":7}'] }, {}] } });
+    const sessionId = "session-invalid-schema-cache";
+    const first = inputMessage("invalid-schema-cache-first", "return an answer");
+    const outputSchema = {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+      additionalProperties: false,
+    };
+    const invalid = await harness.call("run", runRequest({
+      runId: "invalid-schema-cache-run",
+      messages: undefined,
+      handoff: handoff(sessionId, [first], first.id),
+      outputSchema,
+    }));
+    expect(invalid.reason).toBe("error");
+
+    const next = entry("invalid-schema-cache-next", 2, "user", [{ type: "text", text: "continue" }]);
+    const resumed = await harness.call("run", runRequest({
+      runId: "invalid-schema-cache-next-run",
+      messages: undefined,
+      handoff: handoff(sessionId, [first, next], next.id),
+    }));
+    expect(resumed.reason).toBe("stop");
+    expect(await harness.requests("thread/start")).toHaveLength(2);
+    expect(await harness.requests("thread/resume")).toHaveLength(0);
+  });
+
   it("ignores requested effort when the model exposes no effort control", async () => {
     const harness = await start({
       scenario: {
