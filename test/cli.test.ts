@@ -143,6 +143,27 @@ describe("Codex plugin CLI through Core", () => {
     expect(failed.stderr).not.toContain("fixture private failure detail");
   });
 
+  it("rejects both OAuth login forms before app-server startup when any API key setting exists", async () => {
+    const sentinel = "private-configured-api-key";
+    const keySettings: Array<Record<string, string | boolean | number>> = [
+      { apiKey: sentinel },
+      { apiKeyEnv: "WINDLINE_TEST_CODEX_API_KEY" },
+      { apiKeySecret: "private-test-secret-id" },
+    ];
+    for (const setting of keySettings) {
+      for (const args of [["login"], ["login", "--device-code"]]) {
+        const home = await createCliHome({ config: setting });
+        const result = await home.run(args, { WINDLINE_TEST_CODEX_API_KEY: sentinel });
+        expect(result.code).toBe(1);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain("Remove apiKey, apiKeyEnv, or apiKeySecret");
+        expect(result.stderr + result.stdout).not.toContain(sentinel);
+        expect(result.stderr + result.stdout).not.toContain("private-test-secret-id");
+        expect(await home.rpc()).toEqual([]);
+      }
+    }
+  });
+
   it("cancels an in-progress login when interrupted", async () => {
     const home = await createCliHome({ scenario: { login: { completion: "pending" } } });
     const child = home.start(["login"]);

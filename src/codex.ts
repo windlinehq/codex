@@ -331,6 +331,12 @@ export class WindlineCodex {
   }
 
   async cliLogin(deviceCode: boolean, showPrompt: (prompt: CodexLoginPrompt) => void): Promise<void> {
+    if (this.hasConfiguredApiKey()) {
+      throw new InferencePluginError(
+        "invalid_request",
+        "ChatGPT OAuth login is unavailable while an API key setting is configured. Remove apiKey, apiKeyEnv, or apiKeySecret from [windline-codex] first.",
+      );
+    }
     const rpc = await this.startServer();
     this.cliLoginInProgress = true;
     let loginId: string | undefined;
