@@ -36,6 +36,7 @@ import { nativeToolCapabilities, nativeToolResult } from "./native.js";
 const PROVIDER = "windline-codex";
 const DEFAULT_INTERACTION_TIMEOUT = 60_000;
 const TURN_TIMEOUT = 10 * 60_000;
+const LOGIN_TIMEOUT = 10 * 60_000;
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const toolNamePattern = /^[a-zA-Z0-9_-]+$/;
 
@@ -92,6 +93,17 @@ type CompactState = {
   interrupt?: () => void;
   error?: unknown;
   finish(): void;
+};
+
+type LoginCompletion = { success: boolean };
+
+export type CodexLoginPrompt = { url: string; userCode?: string };
+
+export type CodexAuthStatus = {
+  signedIn: boolean;
+  accountType?: string;
+  requiresOpenaiAuth: boolean;
+  authSource: "config" | "codex-home";
 };
 
 function hash(value: string): string {
@@ -153,6 +165,16 @@ function waitBriefly(promise: Promise<unknown>, timeoutMs: number): Promise<void
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function safeHttpsUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function textFromContent(content: unknown): string {
@@ -253,6 +275,9 @@ export class WindlineCodex {
   private readonly retiredCompactTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly locks = new Map<string, Promise<void>>();
   private readonly scratchPaths = new Set<string>();
+  private readonly loginWaiters = new Map<string, (completion: LoginCompletion) => void>();
+  private readonly loginCompletions = new Map<string, LoginCompletion>();
+  private cliLoginInProgress = false;
   private readonly methodNames = new Set(["getCapabilities", "listModels", "run", "compact"]);
 
   static async open(context: PluginContext): Promise<WindlineCodex> {
@@ -299,7 +324,96 @@ export class WindlineCodex {
       try { await (await import("node:fs/promises")).rm(path, { recursive: true, force: true }); } catch { /* cleanup is best effort */ }
     }
     this.scratchPaths.clear();
+    for (const resolve of this.loginWaiters.values()) resolve({ success: false });
+    this.loginWaiters.clear();
+    this.loginCompletions.clear();
     this.authSecretValue = undefined;
+  }
+
+  async cliLogin(deviceCode: boolean, showPrompt: (prompt: CodexLoginPrompt) => void): Promise<void> {
+    const rpc = await this.startServer();
+    this.cliLoginInProgress = true;
+    let loginId: string | undefined;
+    let interrupted = false;
+    let cancelRequest: Promise<void> | undefined;
+    let signalResolve!: () => void;
+    const signal = new Promise<void>((resolve) => { signalResolve = resolve; });
+    const cancel = () => {
+      interrupted = true;
+      signalResolve();
+      if (loginId) cancelRequest = this.cancelLogin(rpc, loginId);
+    };
+    process.once("SIGINT", cancel);
+    try {
+      const result = await rpc.request<Record<string, unknown>>("account/login/start", {
+        type: deviceCode ? "chatgptDeviceCode" : "chatgpt",
+      });
+      loginId = typeof result.loginId === "string" ? result.loginId : undefined;
+      if (!loginId) throw new InferencePluginError("provider_error", "Codex did not return a login identifier.");
+      const url = safeHttpsUrl(deviceCode ? result.verificationUrl : result.authUrl);
+      const userCode = deviceCode && typeof result.userCode === "string" && /^[A-Za-z0-9-]{1,32}$/.test(result.userCode)
+        ? result.userCode
+        : undefined;
+      if (!url || (deviceCode && !userCode)) throw new InferencePluginError("provider_error", "Codex returned invalid login details.");
+      const completion = this.waitForLogin(loginId);
+      showPrompt({ url, ...(userCode ? { userCode } : {}) });
+      if (interrupted) {
+        await (cancelRequest ?? this.cancelLogin(rpc, loginId)).catch(() => undefined);
+        throw new InferencePluginError("cancelled", "Codex login was cancelled.");
+      }
+      const outcome = await Promise.race([
+        completion,
+        signal.then(() => ({ success: false, interrupted: true } as const)),
+      ]);
+      if ("interrupted" in outcome) {
+        await (cancelRequest ?? this.cancelLogin(rpc, loginId)).catch(() => undefined);
+        throw new InferencePluginError("cancelled", "Codex login was cancelled.");
+      }
+      if (!outcome.success) throw new InferencePluginError("auth", "Codex login failed.");
+      this.authReady = false;
+      this.authFingerprint = "unknown";
+      this.models = undefined;
+      this.modelContextWindow.clear();
+    } finally {
+      this.cliLoginInProgress = false;
+      process.removeListener("SIGINT", cancel);
+      if (loginId) {
+        this.loginWaiters.get(loginId)?.({ success: false });
+        this.loginWaiters.delete(loginId);
+        this.loginCompletions.delete(loginId);
+      }
+    }
+  }
+
+  async cliStatus(): Promise<CodexAuthStatus> {
+    const rpc = await this.startServer();
+    const configuredKey = this.hasConfiguredApiKey();
+    if (configuredKey) await this.applyConfiguredApiKey(rpc);
+    const response = await rpc.request<Record<string, unknown>>("account/read", { refreshToken: false });
+    const account = isObject(response.account) ? response.account : undefined;
+    const requiresOpenaiAuth = response.requiresOpenaiAuth === true;
+    return {
+      signedIn: Boolean(account),
+      ...(account && typeof account.type === "string" ? { accountType: account.type } : {}),
+      requiresOpenaiAuth,
+      authSource: configuredKey ? "config" : "codex-home",
+    };
+  }
+
+  async cliLogout(): Promise<boolean> {
+    const rpc = await this.startServer();
+    await rpc.request("account/logout", {});
+    this.authReady = false;
+    this.authFingerprint = "unknown";
+    this.apiKeyLoginAttempted = false;
+    this.models = undefined;
+    this.modelContextWindow.clear();
+    return this.hasConfiguredApiKey();
+  }
+
+  async cliModels(): Promise<ModelInfo[]> {
+    await this.ensureServer();
+    return this.fetchModels(true);
   }
 
   private async initialize(context: PluginContext): Promise<void> {
@@ -406,12 +520,35 @@ export class WindlineCodex {
     return undefined;
   }
 
-  private async ensureServer(): Promise<CodexAppServer> {
+  private hasConfiguredApiKey(): boolean {
+    return Boolean(this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret);
+  }
+
+  private async applyConfiguredApiKey(rpc: CodexAppServer): Promise<void> {
+    if (!this.hasConfiguredApiKey() || this.apiKeyLoginAttempted) return;
+    const apiKey = await this.readApiKey();
+    if (!apiKey) throw new InferencePluginError("auth", "The configured Codex API key is unavailable.");
+    this.apiKeyLoginAttempted = true;
+    try {
+      await rpc.request("account/login/start", { type: "apiKey", apiKey });
+    } catch (error) {
+      this.apiKeyLoginAttempted = false;
+      if (error instanceof InferencePluginError && error.inferenceError.code === "provider_unavailable") throw error;
+      throw new InferencePluginError("auth", "Codex API key authentication failed.");
+    }
+  }
+
+  private async startServer(): Promise<CodexAppServer> {
     if (this.closed) throw new InferencePluginError("provider_unavailable", "Windline Codex is unloaded.", true);
     if (!this.rpc) throw new InferencePluginError("provider_unavailable", "Windline Codex is not initialized.", true);
     await this.rpc.start();
-    await this.ensureAuth();
     return this.rpc;
+  }
+
+  private async ensureServer(): Promise<CodexAppServer> {
+    const rpc = await this.startServer();
+    await this.ensureAuth();
+    return rpc;
   }
 
   private async ensureAuth(force = false): Promise<void> {
@@ -426,19 +563,8 @@ export class WindlineCodex {
   private async authenticate(): Promise<void> {
     const rpc = this.rpc;
     if (!rpc) throw new InferencePluginError("provider_unavailable", "Windline Codex is not initialized.", true);
-    let apiKey: string | undefined;
-    if (this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret) {
-      apiKey = await this.readApiKey();
-      if (!this.apiKeyLoginAttempted) {
-        try {
-          await rpc.request("account/login/start", { type: "apiKey", apiKey });
-          this.apiKeyLoginAttempted = true;
-        } catch (error) {
-          if (error instanceof InferencePluginError && error.inferenceError.code === "provider_unavailable") throw error;
-          throw new InferencePluginError("auth", "Codex API key authentication failed.");
-        }
-      }
-    }
+    await this.applyConfiguredApiKey(rpc);
+    const apiKey = this.hasConfiguredApiKey() ? await this.readApiKey() : undefined;
     const response = await rpc.request<Record<string, unknown>>("account/read", { refreshToken: false });
     const account = isObject(response.account) ? response.account : undefined;
     if (response.requiresOpenaiAuth === true && !account) throw new InferencePluginError("auth", "Codex is not authenticated in Windline's isolated Codex home.");
@@ -448,6 +574,28 @@ export class WindlineCodex {
     const authMode = account && typeof account.type === "string" ? account.type : (apiKey ? "apiKey" : "codex-home");
     this.authFingerprint = hash(stable({ authMode, userId, email, workspaceName, key: this.authSecretHash }));
     this.authReady = true;
+  }
+
+  private waitForLogin(loginId: string): Promise<LoginCompletion> {
+    const completed = this.loginCompletions.get(loginId);
+    if (completed) {
+      this.loginCompletions.delete(loginId);
+      return Promise.resolve(completed);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.loginWaiters.delete(loginId);
+        reject(new InferencePluginError("provider_unavailable", "Codex login timed out.", true));
+      }, LOGIN_TIMEOUT);
+      this.loginWaiters.set(loginId, (completion) => {
+        clearTimeout(timer);
+        resolve(completion);
+      });
+    });
+  }
+
+  private async cancelLogin(rpc: CodexAppServer, loginId: string): Promise<void> {
+    await rpc.request("account/login/cancel", { loginId }, { timeoutMs: 2_000 });
   }
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
@@ -1122,6 +1270,8 @@ export class WindlineCodex {
       this.apiKeyLoginAttempted = false;
       this.models = undefined;
       this.modelContextWindow.clear();
+      for (const resolve of this.loginWaiters.values()) resolve({ success: false });
+      this.loginWaiters.clear();
       for (const state of this.activeTurns.values()) {
         state.fail(failure);
       }
@@ -1132,11 +1282,30 @@ export class WindlineCodex {
       }
       return;
     }
+    if (message.method === "account/login/completed") {
+      const params = isObject(message.params) ? message.params : undefined;
+      const loginId = params && typeof params.loginId === "string" ? params.loginId : undefined;
+      if (!params || !loginId) return;
+      const completion = { success: params.success === true };
+      const waiter = this.loginWaiters.get(loginId);
+      if (waiter) {
+        this.loginWaiters.delete(loginId);
+        waiter(completion);
+      } else {
+        this.loginCompletions.set(loginId, completion);
+        while (this.loginCompletions.size > 16) {
+          const oldest = this.loginCompletions.keys().next().value;
+          if (oldest === undefined) break;
+          this.loginCompletions.delete(oldest);
+        }
+      }
+      return;
+    }
     if (message.method === "account/updated") {
       this.authReady = false;
       this.models = undefined;
       this.modelContextWindow.clear();
-      void this.ensureAuth(true).catch(() => {});
+      if (!this.cliLoginInProgress) void this.ensureAuth(true).catch(() => {});
       return;
     }
     const params = isObject(message.params) ? message.params : undefined;

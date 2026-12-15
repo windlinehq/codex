@@ -1,6 +1,7 @@
-import type { PluginContext } from "@windline/sdk";
+import type { PluginContext, PluginRunInvocation } from "@windline/sdk";
 import type { InferenceScopeProvider } from "@windline/sdk";
 import { WindlineCodex } from "./codex.js";
+import { runCodexCli } from "./cli.js";
 
 const editableFields = {
   "inference@1:RunStart": ["/model", "/effort", "/fast", "/maxOutputTokens"],
@@ -75,5 +76,12 @@ export default {
   async unload(): Promise<void> {
     await codex?.close();
     codex = undefined;
+  },
+  async run({ args }: PluginRunInvocation): Promise<number> {
+    if (!codex) {
+      console.error("windline-codex has not finished initializing.");
+      return 1;
+    }
+    return runCodexCli(codex, args);
   },
 };

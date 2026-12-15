@@ -19,6 +19,17 @@ function record(direction, message) {
   appendFileSync(logPath, `${JSON.stringify({ direction, message })}\n`);
 }
 
+function safeClientMessage(message) {
+  if (message.method !== "account/login/start") return message;
+  return {
+    ...message,
+    params: {
+      type: message.params?.type,
+      ...(typeof message.params?.apiKey === "string" ? { apiKeyPresent: true } : {}),
+    },
+  };
+}
+
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
   record("server", message);
@@ -211,7 +222,7 @@ async function emitTurn(threadId, turnId, turnScenario) {
 }
 
 async function handle(message) {
-  record("client", message);
+  record("client", safeClientMessage(message));
   if (message.method === "initialized") return;
 
   if (message.method === undefined && message.id !== undefined) {
@@ -254,8 +265,34 @@ async function handle(message) {
           });
       return;
     case "account/login/start":
-      loginSuccessful = true;
-      respond(id, { type: "apiKey" });
+      if (params.type === "apiKey") {
+        loginSuccessful = true;
+        respond(id, { type: "apiKey" });
+        return;
+      }
+      {
+        const login = scenario.login ?? {};
+        const loginId = login.loginId ?? "fixture-login-id";
+        loginSuccessful = login.success !== false;
+        const defaults = params.type === "chatgptDeviceCode"
+          ? { loginId, verificationUrl: "https://auth.openai.com/codex/device", userCode: "ABCD-EFGH" }
+          : { loginId, authUrl: "https://auth.openai.com/codex/login" };
+        respond(id, { ...defaults, ...(login.startResult ?? {}) });
+        if (login.completion !== "pending") {
+          setTimeout(() => notification("account/login/completed", {
+            loginId,
+            success: login.success !== false,
+            ...(typeof login.error === "string" ? { error: login.error } : {}),
+          }), login.delayMs ?? 0);
+        }
+      }
+      return;
+    case "account/login/cancel":
+      respond(id, {});
+      return;
+    case "account/logout":
+      loginSuccessful = false;
+      respond(id, {});
       return;
     case "model/list": {
       const pages = scenario.modelPages ?? (Array.isArray(scenario.models)

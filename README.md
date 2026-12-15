@@ -48,14 +48,19 @@ bun ../core/bin/windline.ts config validate
 bun ../core/bin/windline.ts plugin list
 ```
 
-For interactive Codex login, use the plugin's isolated home:
+Use the plugin commands to manage authentication in its isolated Codex home:
 
 ```sh
-mkdir -p "$WINDLINE_HOME/data/windline-codex/sessions/codex-home"
-CODEX_HOME="$WINDLINE_HOME/data/windline-codex/sessions/codex-home" codex login
+bun ../core/bin/windline.ts plugin codex login
+bun ../core/bin/windline.ts plugin codex login --device-code
+bun ../core/bin/windline.ts plugin codex status
+bun ../core/bin/windline.ts plugin codex logout
+bun ../core/bin/windline.ts plugin codex models
 ```
 
-The adapter launches the app-server with an isolated `HOME` and `CODEX_HOME`; it does not read or write the host's Codex account files. Headless setups can provide `apiKey`, name an environment variable with `apiKeyEnv`, or configure a `secret@1` provider and `apiKeySecret`. Windline resolves the key only when the app-server is first needed and sends it through `account/login/start` using Codex's ephemeral credential store. It does not put the key in the child process environment or Codex config file.
+The browser login command prints the ChatGPT authorization URL and waits for the app-server to report completion. Device-code login prints its verification URL and code. Both commands, `status`, `logout`, and `models` use the same isolated `CODEX_HOME` as provider runs; they never read or write the host user's Codex account files. `status` succeeds when the isolated home is signed out. `status --json` and `models --json` print machine-readable output. Invalid command usage exits with code 2; operational failures exit with code 1.
+
+Headless setups can provide `apiKey`, name an environment variable with `apiKeyEnv`, or configure a `secret@1` provider and `apiKeySecret`. Windline resolves the key only when the app-server is first needed and sends it through `account/login/start` using Codex's ephemeral credential store. It does not put the key in the child process environment or Codex config file. `status` identifies this as configuration-managed auth, and `logout` reports that a configured key can be applied again on later provider use. Remove the API key setting to use ChatGPT OAuth as the provider's auth source.
 
 ## Permissions for an agent turn
 
@@ -130,7 +135,7 @@ bun test
 bun run typecheck
 ```
 
-The agent end-to-end test runs Core, the sibling `windline-agent`, this plugin, and the committed fake Codex app-server. It checks a completed agent turn, the isolated Codex home, the read-only sandbox, default-deny behavior, and the config and permission gates. It does not need Codex login or make paid calls. The optional `test/live.test.ts` case runs when a Codex CLI is found and is skipped when none is installed. It uses a local mock Responses API to check the default model's `additional_tools` exposure, the standard Responses tool roundtrip, and absence of Authorization headers or `skills_instructions` in requests. It makes no real API calls.
+The integration tests run Core, the sibling `windline-agent`, this plugin, and the committed fake Codex app-server. They cover app-server auth, the plugin commands through Core's CLI, the isolated Codex home, the read-only sandbox, default-deny behavior, and the config and permission gates. They do not need Codex login or make paid calls. The optional `test/live.test.ts` case runs when a Codex CLI is found and is skipped when none is installed. It uses a local mock Responses API to check the default model's `additional_tools` exposure, the standard Responses tool roundtrip, and absence of Authorization headers or `skills_instructions` in requests. It makes no real API calls.
 
 ## Limitations
 
