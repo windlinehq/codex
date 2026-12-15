@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { readFile } from "node:fs/promises";
 import { createHarness, entry, handoff, waitFor, type TestHarness } from "./fixtures/harness.js";
 
 const active: TestHarness[] = [];
@@ -138,6 +139,7 @@ describe("windline-codex app-server integration", () => {
     expect(launch.args).toContain("stdio://");
     expect(launch.codexHome).toBe(harness.codexHome);
     expect(launch.codexHome.startsWith(`${harness.home}/data/windline-codex/`)).toBe(true);
+    expect(await readFile(`${harness.codexHome}/config.toml`, "utf8")).toContain("view_image = false");
 
     const messages = log.filter((item) => item.direction === "client").map((item) => item.message);
     expect(messages[0].method).toBe("initialize");
@@ -491,6 +493,9 @@ describe("windline-codex app-server integration", () => {
     const requests = await harness.requests();
     expect(requests.filter((message) => message.method === "thread/compact/start")).toHaveLength(1);
     expect(requests.filter((message) => message.method === "thread/resume").length).toBeGreaterThanOrEqual(2);
+    expect(requests.filter((message) => message.method === "thread/resume").every((message) =>
+      (message.params as Record<string, any>)?.config?.["features.view_image"] === false,
+    )).toBe(true);
     expect(requests.filter((message) => message.method === "thread/start")).toHaveLength(1);
 
     const unavailable = await harness.call("compact", {

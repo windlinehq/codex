@@ -335,6 +335,7 @@ export class WindlineCodex {
       "[features]",
       "shell_tool = false",
       "multi_agent_v2 = false",
+      "view_image = false",
       "hooks = false",
       "plugin_hooks = false",
       "[tools.experimental_request_user_input]",
@@ -1364,6 +1365,7 @@ export class WindlineCodex {
             approvalPolicy: "untrusted",
             approvalsReviewer: "user",
             sandbox: "read-only",
+            config: this.codexConfigOverrides(),
           }, { signal: opts.signal });
         } catch {
           if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
