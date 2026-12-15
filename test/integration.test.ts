@@ -46,9 +46,9 @@ describe("windline-codex app-server integration", () => {
       supportsNativeCompaction: true,
       canDisableNativeTools: false,
     });
-    expect(capabilities.unmediatedNativeTools).toEqual(expect.arrayContaining([
-      expect.objectContaining({ canDisable: false, enabledByDefault: true }),
-    ]));
+    expect(capabilities.unmediatedNativeTools).toEqual([
+      expect.objectContaining({ name: "apply_patch", canDisable: false, enabledByDefault: true }),
+    ]);
     expect(models.map((model: { id: string }) => model.id)).toEqual(["gpt-5.2", "gpt-5.1"]);
     expect(models[0]).toMatchObject({
       provider: "windline-codex",
