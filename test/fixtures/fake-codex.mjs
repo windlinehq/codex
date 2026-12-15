@@ -10,6 +10,8 @@ let turnIndex = 0;
 let serverRequestId = 1;
 let threadIndex = 0;
 let compactIndex = 0;
+let loginSuccessful = false;
+let hangRequestOnceUsed = false;
 const activeTurns = new Map();
 const pendingServerRequests = new Map();
 
@@ -216,6 +218,10 @@ async function handle(message) {
   }
 
   const { id, method, params = {} } = message;
+  if (scenario.hangRequestOnce === method && !hangRequestOnceUsed) {
+    hangRequestOnceUsed = true;
+    return;
+  }
   const failure = configuredFailure(method);
   if (failure) {
     respondError(id, failure);
@@ -233,11 +239,17 @@ async function handle(message) {
       });
       return;
     case "account/read":
-      respond(id, scenario.account ?? {
-        account: { type: "apiKey" },
-        userId: "fixture-account",
-        requiresOpenaiAuth: false,
-      });
+      respond(id, scenario.requireLogin && !loginSuccessful
+        ? { account: null, userId: null, requiresOpenaiAuth: true }
+        : scenario.account ?? {
+            account: { type: "apiKey" },
+            userId: "fixture-account",
+            requiresOpenaiAuth: false,
+          });
+      return;
+    case "account/login/start":
+      loginSuccessful = true;
+      respond(id, { type: "apiKey" });
       return;
     case "model/list": {
       const pages = scenario.modelPages ?? (Array.isArray(scenario.models)

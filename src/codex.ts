@@ -427,9 +427,9 @@ export class WindlineCodex {
     if (this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret) {
       apiKey = await this.readApiKey();
       if (!this.apiKeyLoginAttempted) {
-        this.apiKeyLoginAttempted = true;
         try {
           await rpc.request("account/login/start", { type: "apiKey", apiKey });
+          this.apiKeyLoginAttempted = true;
         } catch (error) {
           if (error instanceof InferencePluginError && error.inferenceError.code === "provider_unavailable") throw error;
           throw new InferencePluginError("auth", "Codex API key authentication failed.");

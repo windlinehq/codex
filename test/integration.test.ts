@@ -881,4 +881,34 @@ describe("windline-codex app-server integration", () => {
     const authError = await unauthenticated.call("run", runRequest());
     expect(authError).toMatchObject({ reason: "error", error: { code: "auth", retryable: false } });
   });
+
+  it("retries API key login after a non-crash rejection in the same app-server process", async () => {
+    const harness = await start({
+      scenario: { failRequest: { method: "account/login/start" }, requireLogin: true },
+      pluginConfig: { apiKey: "fixture-only-api-key" },
+    });
+
+    const failed = await harness.call("run", runRequest({ runId: "login-rejected-first" }));
+    const retried = await harness.call("run", runRequest({ runId: "login-rejected-retry" }));
+
+    expect(failed).toMatchObject({ reason: "error", error: { code: "auth" } });
+    expect(retried.reason).toBe("stop");
+    expect(await harness.requests("account/login/start")).toHaveLength(2);
+    expect((await harness.readLog()).filter((item) => item.direction === "meta")).toHaveLength(1);
+  });
+
+  it("retries API key login after a request timeout in the same app-server process", async () => {
+    const harness = await start({
+      scenario: { hangRequestOnce: "account/login/start", requireLogin: true },
+      pluginConfig: { apiKey: "fixture-only-api-key", interactionTimeoutMs: 300 },
+    });
+
+    const failed = await harness.call("run", runRequest({ runId: "login-timeout-first" }));
+    const retried = await harness.call("run", runRequest({ runId: "login-timeout-retry" }));
+
+    expect(failed).toMatchObject({ reason: "error", error: { code: "provider_unavailable", retryable: true } });
+    expect(retried.reason).toBe("stop");
+    expect(await harness.requests("account/login/start")).toHaveLength(2);
+    expect((await harness.readLog()).filter((item) => item.direction === "meta")).toHaveLength(1);
+  });
 });
