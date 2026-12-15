@@ -1,0 +1,23 @@
+{
+  "name": "windline-codex",
+  "entry": "src/index.ts",
+  "provides": ["inference@1"],
+  "want": ["secret@1"],
+  "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "codexPath": { "type": "string", "minLength": 1 },
+      "modelProvider": { "type": "string", "minLength": 1 },
+      "apiKey": { "type": "string", "minLength": 1 },
+      "apiKeySecret": { "type": "string", "minLength": 1 },
+      "apiKeyEnv": { "type": "string", "minLength": 1 },
+      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
+      "interactionTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000 },
+      "nativeSandbox": { "enum": ["read-only", "workspace-write"] },
+      "allowNativeTools": { "type": "boolean" }
+    },
+    "additionalProperties": false
+  }
+}
