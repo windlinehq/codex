@@ -31,7 +31,7 @@ import { SessionCache, canResume, missedHistory, type SessionRecord } from "./se
 import { historyItems, turnInput } from "./handoff.js";
 import { asInferenceError, InferencePluginError } from "./errors.js";
 import { CodexAppServer, type RpcMessage } from "./rpc.js";
-import { nativeToolCapabilities, nativeToolResult } from "./native.js";
+import { disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToolSettings } from "./native.js";
 
 const PROVIDER = "windline-codex";
 const DEFAULT_INTERACTION_TIMEOUT = 60_000;
@@ -51,6 +51,7 @@ type Config = {
   interactionTimeoutMs?: number;
   nativeSandbox?: "read-only" | "workspace-write";
   allowNativeTools?: boolean;
+  disabledTools?: string[];
 };
 
 type TurnState = {
@@ -64,6 +65,7 @@ type TurnState = {
   controller: AbortController;
   allowedTools: Set<string>;
   toolCalls: Set<string>;
+  pendingFilePaths: Map<string, string[]>;
   terminal?: "completed" | "cancelled" | "failed";
   runId: string;
   req: InferenceRunRequest;
@@ -186,6 +188,16 @@ function textFromContent(content: unknown): string {
   }).join("");
 }
 
+function displayValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  return stable(value);
+}
+
+function optionalDetail(label: string, value: unknown): string[] {
+  if (value === undefined || value === null || value === "") return [];
+  return [`${label}: ${displayValue(value)}`];
+}
+
 function jsonSchemaValidator(schema: Record<string, unknown>): (value: unknown) => boolean {
   try {
     const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
@@ -266,6 +278,7 @@ export class WindlineCodex {
   private authPromise?: Promise<void>;
   private apiKeyLoginAttempted = false;
   private models?: ModelInfo[];
+  private disabledGroups = disabledToolGroups();
   private modelContextWindow = new Map<string, number>();
   private readonly activeTurns = new Map<string, TurnState>();
   private readonly completedTurnIds = new Map<string, string>();
@@ -425,6 +438,7 @@ export class WindlineCodex {
   private async initialize(context: PluginContext): Promise<void> {
     this.context = context;
     this.config = context.config as Config;
+    this.disabledGroups = disabledToolGroups(this.config.disabledTools);
     const sessionRoot = join(context.dataDir, "sessions");
     const codexHome = join(sessionRoot, "codex-home");
     const scratch = join(context.dataDir, "scratch");
@@ -443,9 +457,12 @@ export class WindlineCodex {
       "project_doc_max_bytes = 0",
       "project_doc_fallback_filenames = []",
       "model_auto_compact_token_limit = 2147483647",
-      "web_search = \"disabled\"",
+      ...Object.entries(nativeToolSettings(this.disabledGroups, this.config.allowNativeTools === true))
+        .map(([key, value]) => `${key} = ${JSON.stringify(value)}`),
       "check_for_update_on_startup = false",
       ...(hasApiKey ? ['cli_auth_credentials_store = "ephemeral"'] : []),
+      "features.hooks = false",
+      "features.plugin_hooks = false",
       "[memories]",
       "generate_memories = false",
       "use_memories = false",
@@ -453,18 +470,6 @@ export class WindlineCodex {
       "[skills]",
       "include_instructions = false",
       "[skills.bundled]",
-      "enabled = false",
-      "[features]",
-      "shell_tool = false",
-      "multi_agent_v2 = false",
-      "view_image = false",
-      "hooks = false",
-      "plugin_hooks = false",
-      "[tools.experimental_request_user_input]",
-      "enabled = false",
-      "[tools.update_plan]",
-      "enabled = false",
-      "[agents]",
       "enabled = false",
       "",
       ].join("\n"), "utf8");
@@ -615,7 +620,7 @@ export class WindlineCodex {
       supportsImages: true,
       canDisableNativeTools: false,
       nativeToolsDisabled: false,
-      unmediatedNativeTools: nativeToolCapabilities(),
+      unmediatedNativeTools: nativeToolCapabilities(this.disabledGroups, this.config.allowNativeTools === true),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
       supportsNativeCompaction: true,
@@ -832,10 +837,10 @@ export class WindlineCodex {
               excludeTurns: true,
               model: req.model,
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
-              approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
+              approvalPolicy: "untrusted",
               approvalsReviewer: "user",
               sandbox: this.sandboxFor(req.allowNativeTools === true),
-              config: this.codexConfigOverrides(),
+              config: this.codexConfigOverrides(req.allowNativeTools === true),
             }, { signal: opts.signal });
             threadId = this.threadIdFrom(response, record.threadId);
             imported = missedHistory(record, handoff);
@@ -902,7 +907,7 @@ export class WindlineCodex {
               ...(req.fast && model.supportsFast ? { serviceTierForTurn: "fast" } : {}),
               ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
-              approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
+              approvalPolicy: "untrusted",
               approvalsReviewer: "user",
               sandboxPolicy: this.sandboxPolicy(req.allowNativeTools === true),
             }, { timeoutMs: 30_000, signal: startController.signal });
@@ -995,11 +1000,11 @@ export class WindlineCodex {
       ...(this.config.modelProvider ? { modelProvider: this.config.modelProvider } : {}),
       cwd: req.workspaceDir ?? resolve(this.context!.dataDir),
       ephemeral,
-      approvalPolicy: allowNative ? "on-request" : "untrusted",
+      approvalPolicy: "untrusted",
       approvalsReviewer: "user",
       sandbox: this.sandboxFor(allowNative),
       ...(req.systemPrompt ? { baseInstructions: req.systemPrompt } : {}),
-      config: this.codexConfigOverrides(),
+      config: this.codexConfigOverrides(allowNative),
     };
     if (tools.length) {
       params.dynamicTools = tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, inputSchema: tool.inputSchema }));
@@ -1007,25 +1012,19 @@ export class WindlineCodex {
     return params;
   }
 
-  private codexConfigOverrides(): Record<string, unknown> {
+  private codexConfigOverrides(allowNative: boolean): Record<string, unknown> {
     return {
       "project_doc_max_bytes": 0,
       "project_doc_fallback_filenames": [],
       "model_auto_compact_token_limit": 2147483647,
-      "web_search": "disabled",
+      ...nativeToolSettings(this.disabledGroups, allowNative),
       "skills.include_instructions": false,
       "skills.bundled.enabled": false,
       "memories.generate_memories": false,
       "memories.use_memories": false,
       "memories.dedicated_tools": false,
-      "features.shell_tool": false,
-      "features.multi_agent_v2": false,
-      "features.view_image": false,
       "features.hooks": false,
       "features.plugin_hooks": false,
-      "tools.experimental_request_user_input.enabled": false,
-      "tools.update_plan.enabled": false,
-      "agents.enabled": false,
     };
   }
 
@@ -1069,7 +1068,7 @@ export class WindlineCodex {
         ...(effort ? { effort } : {}),
         ...(req.fast && model.supportsFast ? { serviceTierForTurn: "fast" } : {}),
         ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
-        approvalPolicy: req.allowNativeTools ? "on-request" : "untrusted",
+        approvalPolicy: "untrusted",
         approvalsReviewer: "user",
         sandboxPolicy: this.sandboxPolicy(req.allowNativeTools === true),
       }, { timeoutMs: 30_000, signal: startController.signal });
@@ -1178,6 +1177,7 @@ export class WindlineCodex {
           state.controller.abort();
           resolveDone({ turn: { status: "failed" }, cancelled: false });
         }, controller: new AbortController(), allowedTools: new Set(tools.map((tool) => tool.name)), toolCalls: new Set(),
+        pendingFilePaths: new Map(),
         text: "", reasoning: "", reasoningItems: new Set(), compactions: [], accepted: false, settled: false,
         ...(effortUsed ? { effortUsed } : {}),
         ...(currentEntryBeforeTurn ? { currentEntryBeforeTurn } : {}),
@@ -1423,6 +1423,7 @@ export class WindlineCodex {
   }
 
   private onItemCompleted(state: TurnState, item: Record<string, unknown>): void {
+    if (typeof item.id === "string") state.pendingFilePaths.delete(item.id);
     if (item.type === "agentMessage" && typeof item.text === "string" && !state.text) {
       state.text = item.text;
     }
@@ -1446,6 +1447,10 @@ export class WindlineCodex {
 
   private onNativeToolStart(state: TurnState, item: Record<string, unknown>): void {
     if (!isNativeTool(item)) return;
+    if (item.type === "fileChange" && typeof item.id === "string" && Array.isArray(item.changes)) {
+      const paths = item.changes.flatMap((change) => isObject(change) && typeof change.path === "string" ? [change.path] : []);
+      if (paths.length) state.pendingFilePaths.set(item.id, paths);
+    }
     const input = item.command ?? item.changes ?? item.query ?? item;
     safeCallback(state.opts.onEvent, {
       type: "tool_call_start",
@@ -1478,11 +1483,110 @@ export class WindlineCodex {
   private async onServerRequest(message: RpcMessage): Promise<unknown> {
     const params = isObject(message.params) ? message.params : {};
     if (message.method === "item/tool/call") return this.handleDynamicTool(params);
-    if (message.method === "item/commandExecution/requestApproval" || message.method === "item/fileChange/requestApproval") return { decision: "decline" };
-    if (message.method === "item/permissions/requestApproval") return { permissions: {}, scope: "turn" };
-    if (message.method === "item/tool/requestUserInput") return { answers: {} };
+    if (message.method === "item/commandExecution/requestApproval" || message.method === "item/fileChange/requestApproval") {
+      const approved = await this.requestNativeApproval(message.method, params);
+      return { decision: approved ? "accept" : "decline" };
+    }
+    if (message.method === "item/permissions/requestApproval") {
+      const approved = await this.requestNativeApproval(message.method, params);
+      return { permissions: approved && isObject(params.permissions) ? params.permissions : {}, scope: "turn" };
+    }
+    if (message.method === "item/tool/requestUserInput") return this.requestUserInput(params);
     if (message.method === "mcpServer/elicitation/request") return { action: "decline", content: null, _meta: null };
     throw new Error("Unsupported Codex app-server request.");
+  }
+
+  private nativeInteractionTurn(params: Record<string, unknown>): TurnState | undefined {
+    const { threadId, turnId, itemId } = params;
+    if (typeof threadId !== "string" || !threadId || typeof turnId !== "string" || !turnId ||
+        typeof itemId !== "string" || !itemId) return;
+    const state = this.activeTurns.get(threadId);
+    if (!state || state.turnId !== turnId || state.terminal || state.settled ||
+        state.opts.signal?.aborted || state.controller.signal.aborted || !state.req.allowNativeTools) return;
+    return state;
+  }
+
+  private async requestUserInput(params: Record<string, unknown>) {
+    const state = this.nativeInteractionTurn(params);
+    const ask = state?.opts.requestUserInput;
+    const answers = new Map<string, { answers: string[] }>();
+    if (!state || !ask || this.disabledGroups.has("request_user_input") ||
+        typeof params.itemId !== "string" || !Array.isArray(params.questions)) return { answers: {} };
+    try {
+      for (const question of params.questions) {
+        // Agent's ordinary question surface is not a secret input channel.
+        if (!isObject(question) || question.isSecret || typeof question.id !== "string" || !question.id ||
+            answers.has(question.id) || typeof question.question !== "string" || !question.question) continue;
+        const options = Array.isArray(question.options) ? question.options.flatMap((option) =>
+          isObject(option) && typeof option.label === "string" && option.label
+            ? [{ label: option.label, ...(typeof option.description === "string" && option.description
+              ? { description: option.description } : {}) }] : []) : [];
+        const answer = await abortable(ask({
+          prompt: question.question,
+          toolCallId: params.itemId,
+          ...(options.length ? { options } : {}),
+        }, state.controller.signal), state.controller.signal);
+        if (this.nativeInteractionTurn(params) !== state) return { answers: {} };
+        if (typeof answer !== "string" || !answer.trim()) break;
+        answers.set(question.id, { answers: [answer] });
+      }
+      return { answers: Object.fromEntries(answers) };
+    } catch {
+      return { answers: {} };
+    }
+  }
+
+  private async requestNativeApproval(method: string, params: Record<string, unknown>): Promise<boolean> {
+    const state = this.nativeInteractionTurn(params);
+    const callback = state?.opts.requestApproval;
+    if (!state || !callback || typeof params.itemId !== "string") return false;
+    if (method === "item/commandExecution/requestApproval" && this.disabledGroups.has("shell")) return false;
+    if (method === "item/permissions/requestApproval" && !isObject(params.permissions)) return false;
+
+    const kind = method === "item/commandExecution/requestApproval" ? "command execution"
+      : method === "item/fileChange/requestApproval" ? "file change" : "additional permissions";
+    const details = method === "item/commandExecution/requestApproval"
+      ? [
+          ...optionalDetail("Action kind", params.kind),
+          ...optionalDetail("Command", params.command),
+          ...optionalDetail("Working directory", params.cwd),
+          ...optionalDetail("Codex reason", params.reason),
+          ...optionalDetail("Network approval context", params.networkApprovalContext),
+          ...optionalDetail("Additional permissions", params.additionalPermissions),
+          ...optionalDetail("Proposed execution policy amendment", params.proposedExecpolicyAmendment),
+          ...optionalDetail("Proposed network policy amendments", params.proposedNetworkPolicyAmendments),
+        ]
+      : method === "item/fileChange/requestApproval"
+        ? [
+            ...optionalDetail("Requested path", params.grantRoot),
+            ...optionalDetail("Affected files", state.pendingFilePaths.get(params.itemId)),
+            ...optionalDetail("Codex reason", params.reason),
+          ]
+        : [
+            `Requested permissions: ${displayValue(params.permissions)}`,
+            ...optionalDetail("Working directory", params.cwd),
+            ...optionalDetail("Codex reason", params.reason),
+          ];
+    details.push("Approval applies to this request only, and any additional permission grant is limited to this turn.");
+    const prompt = `Codex requests approval for ${kind}.\n${details.join("\n")}`;
+    const { itemId, turnId, threadId } = params;
+    try {
+      const approved = await abortable(Promise.resolve().then(() => callback({
+        prompt,
+        toolCallId: itemId,
+        metadata: {
+          provider: PROVIDER,
+          requestType: method,
+          threadId,
+          turnId,
+          itemId,
+          scope: "turn",
+        },
+      }, state.controller.signal)), state.controller.signal);
+      return approved === true && this.nativeInteractionTurn(params) === state;
+    } catch {
+      return false;
+    }
   }
 
   private async handleDynamicTool(params: Record<string, unknown>): Promise<unknown> {
@@ -1559,7 +1663,7 @@ export class WindlineCodex {
             approvalPolicy: "untrusted",
             approvalsReviewer: "user",
             sandbox: "read-only",
-            config: this.codexConfigOverrides(),
+            config: this.codexConfigOverrides(false),
           }, { signal: opts.signal });
         } catch {
           if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
@@ -1676,8 +1780,9 @@ export class WindlineCodex {
       toolHash,
       nativeTools,
       sandbox: this.sandboxFor(nativeTools),
-      approvalPolicy: nativeTools ? "on-request" : "untrusted",
+      approvalPolicy: "untrusted",
       nativeToolConfig: this.config.allowNativeTools === true,
+      toolSettings: nativeToolSettings(this.disabledGroups, nativeTools),
     }));
   }
 

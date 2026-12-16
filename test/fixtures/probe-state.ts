@@ -6,6 +6,7 @@ type ProbeContext = {
 
 let context: ProbeContext | undefined;
 const eventEnds: Array<Record<string, unknown>> = [];
+let approvalResponder: { delegation: string; approved: boolean } | undefined;
 
 export function bindProbeContext(value: unknown): void {
   context = value as ProbeContext;
@@ -34,4 +35,20 @@ export function readEventEnds(): Array<Record<string, unknown>> {
 
 export function resetEventEnds(): void {
   eventEnds.length = 0;
+}
+
+export function setApprovalResponder(delegation: string, approved: boolean): void {
+  approvalResponder = { delegation, approved };
+}
+
+export async function respondToProbeInteraction(value: unknown): Promise<void> {
+  if (!approvalResponder || !context || !value || typeof value !== "object") return;
+  const event = value as Record<string, any>;
+  await context.scopes.call("agent@1", "windline-agent", "respondToInteraction", event.interactionId, {
+    sessionId: event.sessionId,
+    runId: event.runId,
+    operationRef: event.operationRef,
+    approved: approvalResponder.approved,
+    delegation: approvalResponder.delegation,
+  });
 }

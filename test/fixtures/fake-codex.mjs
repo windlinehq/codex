@@ -135,6 +135,9 @@ async function emitTurn(threadId, turnId, turnScenario) {
   });
 
   if (turnScenario.approval) {
+    if (turnScenario.approval.item) {
+      notification("item/started", { threadId, turnId, item: turnScenario.approval.item });
+    }
     const result = await request(turnScenario.approval.method ?? "item/commandExecution/requestApproval", {
       threadId,
       turnId,

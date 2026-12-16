@@ -76,6 +76,46 @@ async function expectNoProviderTurn(harness: AgentHarness): Promise<void> {
 }
 
 describe("windline-agent to windline-codex path", () => {
+  it("routes a native command approval through AgentInteraction and accepts it for one turn", async () => {
+    const harness = await start({
+      scenario: {
+        turns: [{ approval: { params: { command: "sh -c 'echo fixture'", cwd: "/workspace", reason: "fixture request" } } }],
+      },
+      agentConfig: { allowUnmediatedNativeTools: true },
+      codexConfig: { allowNativeTools: true },
+    });
+    const access = provision(harness, { ownerNative: true, agentNative: true });
+    await harness.setApprovalResponder(access.delegation, true);
+
+    const { run } = await runTurn(harness, access);
+    expect(run).toMatchObject({ status: "completed", outcome: "completed" });
+
+    const log = await harness.readLog();
+    const approval = log.find((entry) => entry.direction === "server" && entry.message.method === "item/commandExecution/requestApproval");
+    const reply = log.find((entry) => entry.direction === "client" && entry.message.id === approval?.message.id);
+    expect(reply?.message.result).toEqual({ decision: "accept" });
+    const turnStart = (await harness.requests("turn/start"))[0];
+    expect(turnStart?.params).toMatchObject({ approvalPolicy: "untrusted" });
+    const serializedLog = JSON.stringify(log);
+    expect(serializedLog).not.toContain(access.delegation);
+  });
+
+  it("routes a declined native approval back to Codex as a denial", async () => {
+    const harness = await start({
+      scenario: { turns: [{ approval: { params: { command: "sh -c 'echo fixture'", cwd: "/workspace", reason: "fixture request" } } }] },
+      agentConfig: { allowUnmediatedNativeTools: true },
+      codexConfig: { allowNativeTools: true },
+    });
+    const access = provision(harness, { ownerNative: true, agentNative: true });
+    await harness.setApprovalResponder(access.delegation, false);
+
+    await runTurn(harness, access);
+    const log = await harness.readLog();
+    const approval = log.find((entry) => entry.direction === "server" && entry.message.method === "item/commandExecution/requestApproval");
+    const reply = log.find((entry) => entry.direction === "client" && entry.message.id === approval?.message.id);
+    expect(reply?.message.result).toEqual({ decision: "decline" });
+  });
+
   it("runs a session turn through Core and the fake app-server with both native opt-ins", async () => {
     const harness = await start({
       scenario: { turns: [{ textDeltas: ["agent result from fake Codex"] }] },

@@ -235,8 +235,9 @@ liveTest("drives the plugin through the installed app-server and local Responses
   try {
     const apiUrl = await listen(server);
     const wrapperPath = await makeCodexWrapper({ root, tracePath, cliPath, apiUrl });
-    harness = await createHarness({ codexPath: wrapperPath });
+    harness = await createHarness({ codexPath: wrapperPath, pluginConfig: { allowNativeTools: true } });
     harness.enableTestPermissions();
+    harness.enableNativeToolsPermission();
 
     const capabilities = await harness.call("getCapabilities");
     const models = await harness.call("listModels");
@@ -265,6 +266,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
     const toolCalls: Array<Record<string, unknown>> = [];
     const firstInput = entry("live-user-1", 1, "user", [{ type: "text", text: "Look up windline." }]);
     const firstRun = await harness.call("run", {
+      allowNativeTools: true,
       runId: "live-run-1",
       model: modelId,
       handoff: handoff("live-session", [firstInput], "live-user-1", { tools: [specification] }),
@@ -284,6 +286,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
     });
     const secondInput = entry("live-user-2", 3, "user", [{ type: "text", text: "Continue." }]);
     const secondRun = await harness.call("run", {
+      allowNativeTools: true,
       runId: "live-run-2",
       model: modelId,
       handoff: handoff("live-session", [firstInput, firstAssistant, secondInput], "live-user-2", { tools: [specification] }),
@@ -300,6 +303,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
 
     const defaultInput = entry("live-default-user", 1, "user", [{ type: "text", text: "Use the default model." }]);
     const defaultRun = await harness.call("run", {
+      allowNativeTools: true,
       runId: "live-run-default-model",
       model: defaultModelId,
       handoff: handoff("live-default-session", [defaultInput], "live-default-user"),
@@ -340,7 +344,8 @@ liveTest("drives the plugin through the installed app-server and local Responses
     const visibleToolNames = objectNames(requests[0]?.body.tools);
     expect(visibleToolNames).toContain("apply_patch");
     expect(visibleToolNames).not.toContain("tool_search");
-    expect(visibleToolNames).not.toContain("view_image");
+    expect(visibleToolNames).toEqual(expect.arrayContaining(["exec_command", "write_stdin", "update_plan", "view_image"]));
+    expect(requests[0]?.body.tools).toContainEqual(expect.objectContaining({ type: "web_search" }));
     const defaultRequest = requests.find((item) => item.body.model === defaultModelId);
     const defaultInputItems = Array.isArray(defaultRequest?.body.input) ? defaultRequest.body.input : [];
     const additionalTools = defaultInputItems.flatMap((item) =>
@@ -354,13 +359,9 @@ liveTest("drives the plugin through the installed app-server and local Responses
       "send_message_to_user_async",
       "clock/sleep",
     ]));
-    expect(capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name)).toEqual([
-      "apply_patch",
-      "exec",
-      "wait",
-      "send_message_to_user_async",
-      "clock/sleep",
-    ]);
+    expect(additionalTools).toEqual(expect.arrayContaining(["request_user_input_async", "spawn_agent", "wait_agent"]));
+    const reported = capabilities.unmediatedNativeTools.map((tool: { name: string }) => tool.name);
+    expect(reported).toEqual(expect.arrayContaining([...additionalTools, "exec_command", "view_image", "web_search"]));
     if (!exposedTools.length) {
       const body = requests[0]?.body;
       const appServerRequestSummary = protocol.filter((record) => record.direction === "client")
@@ -402,6 +403,60 @@ liveTest("drives the plugin through the installed app-server and local Responses
       name: "windline_offline_lookup",
       input: { query: "windline" },
     }]);
+
+    await harness.dispose();
+    harness = await createHarness({ codexPath: wrapperPath, pluginConfig: { allowNativeTools: true, disabledTools: ["shell","web_search","view_image","subagents","update_plan","request_user_input","clock/sleep"] } });
+    harness.enableTestPermissions();
+    harness.enableNativeToolsPermission();
+    const disabledRun = await harness.call("run", {
+      allowNativeTools: true,
+      runId: "live-run-disabled-sleep",
+      model: defaultModelId,
+      handoff: handoff("live-disabled-session", [defaultInput], "live-default-user"),
+    });
+    expect(disabledRun.reason).toBe("stop");
+    const input = requests.at(-1)?.body.input;
+    const remaining = Array.isArray(input) ? input.flatMap((item) =>
+      item?.type === "additional_tools" ? additionalToolNames(item) : []) : [];
+    expect(remaining).not.toContain("spawn_agent");
+    expect(remaining).not.toContain("list_agent_models");
+    expect(remaining).not.toContain("request_user_input_async");
+    const disabledStandard = await harness.call("run", {
+      allowNativeTools: true,
+      runId: "live-run-disabled-standard",
+      model: modelId,
+      handoff: handoff("live-disabled-standard", [defaultInput], "live-default-user"),
+    });
+    expect(disabledStandard.reason).toBe("stop");
+    const restricted = requests.at(-1)?.body.tools;
+    expect(objectNames(restricted)).toEqual(["apply_patch"]);
+    expect(restricted).not.toContainEqual(expect.objectContaining({ type: "web_search" }));
+    expect(remaining).toContain("exec");
+    expect(remaining).not.toContain("clock/sleep");
+
+    await harness.dispose();
+    harness = await createHarness({
+      codexPath: wrapperPath, pluginConfig: { allowNativeTools: true, disabledTools: ["exec_command", "subagents"] },
+    });
+    harness.enableTestPermissions();
+    harness.enableNativeToolsPermission();
+    const mixed = await harness.call("run", {
+      allowNativeTools: true, runId: "mixed", model: modelId,
+      handoff: handoff("mixed-session", [defaultInput], "live-default-user"),
+    });
+    expect(mixed.reason).toBe("stop");
+    const mixedTools = objectNames(requests.at(-1)?.body.tools);
+    expect(mixedTools).toContain("view_image");
+    expect(mixedTools).toContain("update_plan");
+    expect(mixedTools).not.toContain("exec_command");
+    expect(mixedTools).not.toContain("write_stdin");
+    expect(mixedTools).not.toContain("list_agent_models");
+    const optedOut = await harness.call("run", {
+      allowNativeTools: false, runId: "no-native", model: modelId,
+      handoff: handoff("no-native-session", [defaultInput], "live-default-user"),
+    });
+    expect(optedOut.reason).toBe("stop");
+    expect(objectNames(requests.at(-1)?.body.tools)).toEqual(["apply_patch"]);
   } finally {
     await harness?.dispose();
     await close(server);

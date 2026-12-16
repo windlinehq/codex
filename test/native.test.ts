@@ -1,20 +1,30 @@
 import { describe, expect, test } from "bun:test";
-import { nativeToolCapabilities, nativeToolResult } from "../src/native.js";
+import { disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToolSettings } from "../src/native.js";
 
 describe("nativeToolCapabilities", () => {
-  test("reports standard and default-model tools without claiming they can be disabled", () => {
+  test("distinguishes model-controlled tools from configurable built-ins", () => {
     const tools = nativeToolCapabilities();
-    expect(tools.map((tool) => tool.name)).toEqual([
-      "apply_patch",
-      "exec",
-      "wait",
-      "send_message_to_user_async",
-      "clock/sleep",
+    expect(tools.filter((tool) => !tool.canDisable).map((tool) => tool.name)).toEqual([
+      "apply_patch", "exec", "wait", "send_message_to_user_async",
     ]);
-    expect(tools.every((tool) => tool.enabledByDefault && !tool.canDisable)).toBe(true);
-    expect(nativeToolCapabilities()).not.toBe(tools);
+    expect(tools.every((tool) => tool.enabledByDefault)).toBe(true);
     expect(nativeToolCapabilities()[0]).not.toBe(tools[0]);
-    expect(tools[1]?.description).toContain("disabling is unverified");
+  });
+
+  test("each manifest name disables the corresponding tool or shared group", async () => {
+    const manifest = await Bun.file(new URL("../windline.json", import.meta.url)).json();
+    const names: string[] = manifest.config.properties.disabledTools.items.enum;
+    const tools = nativeToolCapabilities().filter((tool) => tool.canDisable);
+    for (const tool of tools) expect(names).toContain(tool.name);
+    for (const name of names) {
+      const disabled = disabledToolGroups([name]);
+      const key = name === "shell" ? "exec_command" : name === "subagents" ? "spawn_agent" : name;
+      expect(nativeToolCapabilities(disabled).find((tool) => tool.name === key)?.enabledByDefault).toBe(false);
+      expect(nativeToolSettings(disabled, true)).not.toEqual(nativeToolSettings(new Set(), true));
+    }
+    expect(() => disabledToolGroups(["exec"])).toThrow("Unsupported");
+    expect(disabledToolGroups(["write_stdin"])).toEqual(disabledToolGroups(["shell"]));
+    expect(disabledToolGroups(["spawn_agent"])).toEqual(disabledToolGroups(["subagents"]));
   });
 });
 

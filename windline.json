@@ -17,7 +17,18 @@
       "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
       "interactionTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000 },
       "nativeSandbox": { "enum": ["read-only", "workspace-write"] },
-      "allowNativeTools": { "type": "boolean" }
+      "allowNativeTools": { "type": "boolean" },
+      "disabledTools": {
+        "type": "array",
+        "description": "Disable built-ins by name or group. Shell commands and stdin share a switch, as do subagent tools and user input variants.",
+        "items": { "enum": [
+          "shell", "exec_command", "write_stdin",
+          "subagents", "spawn_agent", "send_input", "wait_agent", "resume_agent", "close_agent",
+          "list_agent_models", "followup_task", "interrupt_agent", "list_agents", "send_message",
+          "web_search", "view_image", "update_plan", "request_user_input", "request_user_input_async", "clock/sleep"
+        ] },
+        "uniqueItems": true
+      }
     },
     "additionalProperties": false
   }

@@ -61,7 +61,7 @@ export async function createHarness(options: {
   scenario?: Scenario;
   withAgent?: boolean;
   codexPath?: string;
-  pluginConfig?: Record<string, string | boolean | number>;
+  pluginConfig?: Record<string, string | boolean | number | string[]>;
 } = {}): Promise<TestHarness> {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-test-"));
   const home = join(root, "home");

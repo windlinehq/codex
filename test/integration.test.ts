@@ -238,6 +238,119 @@ describe("windline-codex app-server integration", () => {
     expect(JSON.stringify(toolReply?.result)).toContain("fixture says yes");
   });
 
+  it("forwards Codex native approval prompts and grants only requested turn permissions", async () => {
+    const harness = await start({
+      pluginConfig: { allowNativeTools: true },
+      scenario: {
+        turns: [
+          { approval: { params: {
+            command: "sh -c 'echo hi'",
+            cwd: "/workspace",
+            reason: "needs shell access",
+            networkApprovalContext: { host: "api.example.test", port: 443 },
+            additionalPermissions: { network: { host: "api.example.test" } },
+          } } },
+          { approval: {
+            method: "item/fileChange/requestApproval",
+            item: { id: "approval-item", type: "fileChange", changes: [{ path: "/workspace/out.txt" }] },
+            params: { grantRoot: "/workspace", reason: "write output" },
+          } },
+          { approval: { method: "item/permissions/requestApproval", params: { permissions: { network: { host: "example.test" } }, reason: "fetch data" } } },
+        ],
+      },
+    });
+    harness.enableNativeToolsPermission();
+    const approvals: Array<{ prompt: string; toolCallId?: string; metadata?: Record<string, unknown> }> = [];
+    const requestApproval = async (request: typeof approvals[number]) => {
+      approvals.push(request);
+      return true;
+    };
+
+    for (let i = 0; i < 3; i++) {
+      const result = await harness.call("run", runRequest({ runId: `approved-${i}`, allowNativeTools: true }), { requestApproval });
+      expect(result.reason).toBe("stop");
+    }
+
+    expect(approvals).toHaveLength(3);
+    expect(approvals[0].prompt).toContain("Command: sh -c 'echo hi'");
+    expect(approvals[0].prompt).toContain("Working directory: /workspace");
+    expect(approvals[0].prompt).toContain("Network approval context: {\"host\":\"api.example.test\",\"port\":443}");
+    expect(approvals[0].prompt).toContain("Additional permissions: {\"network\":{\"host\":\"api.example.test\"}}");
+    expect(approvals[0].prompt).toContain("Approval applies to this request only");
+    expect(approvals[1].prompt).toContain("Requested path: /workspace");
+    expect(approvals[1].prompt).toContain('Affected files: ["/workspace/out.txt"]');
+    expect(approvals[2].prompt).toContain("any additional permission grant is limited to this turn");
+    expect(approvals.every((request) => request.metadata?.scope === "turn")).toBe(true);
+
+    const log = await harness.readLog();
+    const approvalRequests = log.filter((item) => item.direction === "server" && String(item.message.method).endsWith("requestApproval"));
+    const replies = approvalRequests.map((approval) => log.find((item) => item.direction === "client" && item.message.id === approval.message.id)?.message.result);
+    expect(replies[0]).toEqual({ decision: "accept" });
+    expect(replies[1]).toEqual({ decision: "accept" });
+    expect(replies[2]).toEqual({ permissions: { network: { host: "example.test" } }, scope: "turn" });
+  });
+
+  it("applies the selected exclusions to the private profile and capability report", async () => {
+    const harness = await start({ pluginConfig: { allowNativeTools: true, disabledTools: ["clock/sleep", "write_stdin", "spawn_agent"] } });
+    const capabilities = await harness.call("getCapabilities");
+    for (const name of ["clock/sleep", "write_stdin", "exec_command", "spawn_agent", "wait_agent"]) {
+      expect(capabilities.unmediatedNativeTools).toContainEqual(expect.objectContaining({ name, canDisable: true, enabledByDefault: false }));
+    }
+    expect(capabilities.unmediatedNativeTools).toContainEqual(expect.objectContaining({ name: "view_image", enabledByDefault: true }));
+    expect(Bun.TOML.parse(await readFile(`${harness.codexHome}/config.toml`, "utf8"))).toMatchObject({
+      features: { shell_tool: false, sleep_tool: false, view_image: true, multi_agent_v2: false },
+      agents: { enabled: false },
+      web_search: "cached",
+      tools: { update_plan: { enabled: true } },
+    });
+  });
+
+  it("answers native questions with choices or text and skips secret input", async () => {
+    const harness = await start({
+      pluginConfig: { allowNativeTools: true },
+      scenario: { turns: [{ approval: { method: "item/tool/requestUserInput", params: { questions: [
+        { id: "color", question: "Which color?", options: [{ label: "Blue", description: "Cool" }] },
+        { id: "title", question: "Title?" },
+        { id: "secret", question: "Password?", isSecret: true },
+      ] } } }] },
+    });
+    harness.enableNativeToolsPermission();
+    const prompts: unknown[] = [];
+    await harness.call("run", runRequest({ allowNativeTools: true }), {
+      requestUserInput: async (request: unknown) => {
+        prompts.push(request);
+        return prompts.length === 1 ? "Blue" : "Example";
+      },
+    });
+    expect(prompts).toEqual([
+      { prompt: "Which color?", toolCallId: "approval-item", options: [{ label: "Blue", description: "Cool" }] },
+      { prompt: "Title?", toolCallId: "approval-item" },
+    ]);
+    const reply = (await harness.readLog()).find((entry) => entry.direction === "server-result");
+    expect(reply?.message.result).toEqual({ answers: { color: { answers: ["Blue"] }, title: { answers: ["Example"] } } });
+  });
+
+  it("declines unexpected shell and question requests when those groups are disabled", async () => {
+    const harness = await start({
+      pluginConfig: { allowNativeTools: true, disabledTools: ["shell", "request_user_input"] },
+      scenario: { turns: [
+        { approval: {} },
+        { approval: { method: "item/tool/requestUserInput", params: { questions: [{ id: "q", question: "Title?" }] } } },
+      ] },
+    });
+    harness.enableNativeToolsPermission();
+    let prompted = false;
+    for (const runId of ["shell", "question"]) {
+      await harness.call("run", runRequest({ runId, allowNativeTools: true }), {
+        requestUserInput: async () => { prompted = true; return "answer"; },
+        requestApproval: async () => { prompted = true; return true; },
+      });
+    }
+    expect(prompted).toBe(false);
+    const replies = (await harness.readLog()).filter((entry) => entry.direction === "server-result");
+    expect(replies.map((entry) => entry.message.result)).toEqual([{ decision: "decline" }, { answers: {} }]);
+  });
+
   it("keeps run outputs and error details private from public Core event hooks", async () => {
     const outputHarness = await start({
       scenario: {
@@ -316,8 +429,8 @@ describe("windline-codex app-server integration", () => {
     expect(publicError).not.toHaveProperty("error.providerCode");
   });
 
-  it("uses read-only sandbox defaults for opted-in native tools on start, resume, and turn", async () => {
-    const harness = await start({ pluginConfig: { allowNativeTools: true } });
+  it("keeps the read-only sandbox and configured tool exclusions on start, resume, and turn", async () => {
+    const harness = await start({ pluginConfig: { allowNativeTools: true, disabledTools: ["view_image", "web_search"] } });
     harness.enableNativeToolsPermission();
     const first = inputMessage("native-user-1", "first");
     const assistant = entry("native-assistant-1", 2, "assistant", [{ type: "text", text: "fixture response" }], {
@@ -352,8 +465,15 @@ describe("windline-codex app-server integration", () => {
     const threadStart = clientRequests.find((message) => message.method === "thread/start");
     const threadResume = clientRequests.find((message) => message.method === "thread/resume");
     const turns = clientRequests.filter((message) => message.method === "turn/start");
-    expect(threadStart?.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "on-request" });
-    expect(threadResume?.params).toMatchObject({ sandbox: "read-only", approvalPolicy: "on-request" });
+    for (const thread of [threadStart, threadResume]) {
+      expect(thread?.params).toMatchObject({
+        sandbox: "read-only", approvalPolicy: "untrusted",
+        config: {
+          "features.shell_tool": true, "features.view_image": false, web_search: "disabled",
+          "agents.enabled": true, "tools.update_plan.enabled": true, "features.sleep_tool": true,
+        },
+      });
+    }
     expect(turns).toHaveLength(2);
     for (const turn of turns) expect(turn.params).toMatchObject({ sandboxPolicy: { type: "readOnly", networkAccess: false } });
   });

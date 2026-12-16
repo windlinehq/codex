@@ -25,13 +25,51 @@ const NATIVE_TOOLS: NativeToolInfo[] = [
     canDisable: false,
     enabledByDefault: true,
   },
-  {
-    name: "clock/sleep",
-    description: "Observed as sleep under the clock namespace in the installed Codex CLI default model's additional_tools. Model-dependent; disabling is unverified.",
-    canDisable: false,
-    enabledByDefault: true,
-  },
 ];
+
+const TOOL_GROUPS = {
+  shell: ["exec_command", "write_stdin"],
+  subagents: [
+    "spawn_agent", "send_input", "wait_agent", "resume_agent", "close_agent", "list_agent_models",
+    "followup_task", "interrupt_agent", "list_agents", "send_message",
+  ],
+  web_search: ["web_search"],
+  view_image: ["view_image"],
+  update_plan: ["update_plan"],
+  request_user_input: ["request_user_input", "request_user_input_async"],
+  "clock/sleep": ["clock/sleep"],
+} as const;
+
+type Group = keyof typeof TOOL_GROUPS;
+const groups = Object.keys(TOOL_GROUPS) as Group[];
+
+export function disabledToolGroups(names: string[] = []): Set<Group> {
+  const disabled = new Set<Group>();
+  if (!Array.isArray(names)) throw new TypeError("disabledTools must be an array.");
+  for (const name of names) {
+    const group = groups.find((key) => key === name || TOOL_GROUPS[key].some((tool) => tool === name));
+    if (!group) throw new TypeError(`Unsupported Codex disabledTools entry: ${name}`);
+    disabled.add(group);
+  }
+  return disabled;
+}
+
+/** Use the same settings in the isolated profile and per-thread app-server overrides. */
+export function nativeToolSettings(disabled: ReadonlySet<Group>, allowNative: boolean) {
+  const enabled = (group: Group) => allowNative && !disabled.has(group);
+  return {
+    "features.shell_tool": enabled("shell"),
+    "features.view_image": enabled("view_image"),
+    "web_search": enabled("web_search") ? "cached" : "disabled",
+    "tools.update_plan.enabled": enabled("update_plan"),
+    "tools.experimental_request_user_input.enabled": enabled("request_user_input"),
+    "features.default_mode_request_user_input": enabled("request_user_input"),
+    "agents.enabled": enabled("subagents"),
+    // Codex's v2 feature can override agents.enabled even when false.
+    ...(!enabled("subagents") ? { "features.multi_agent_v2": false } : {}),
+    "features.sleep_tool": enabled("clock/sleep"),
+  };
+}
 
 const ERROR_STATUSES = new Set(["failed", "error", "declined", "rejected"]);
 const CANCELLED_STATUSES = new Set(["cancelled", "canceled", "interrupted"]);
@@ -51,8 +89,18 @@ const TOOL_ERROR_CODES = new Set([
 ]);
 
 /** Returns a conservative superset of native tools observed in Codex requests. */
-export function nativeToolCapabilities(): NativeToolInfo[] {
-  return NATIVE_TOOLS.map((tool) => ({ ...tool }));
+export function nativeToolCapabilities(disabled: ReadonlySet<Group> = new Set(), allowNative = true): NativeToolInfo[] {
+  return [
+    ...NATIVE_TOOLS.map((tool) => ({ ...tool })),
+    ...groups.flatMap((group) => TOOL_GROUPS[group].map((name) => ({
+      name,
+      canDisable: true,
+      enabledByDefault: allowNative && !disabled.has(group),
+      description: TOOL_GROUPS[group].length > 1
+        ? `Shares the ${group} switch with ${TOOL_GROUPS[group].filter((other) => other !== name).join(", ")}.`
+        : `Disable with windline-codex.disabledTools using "${name}".`,
+    }))),
+  ];
 }
 
 /** Converts completed Codex v2 turn items to Windline's shared tool result shape. */

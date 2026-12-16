@@ -13,6 +13,7 @@ type Scenario = Record<string, unknown>;
 type PluginConfig = {
   allowNativeTools?: boolean;
   nativeSandbox?: "read-only" | "workspace-write";
+  disabledTools?: string[];
   allowUnmediatedNativeTools?: boolean;
 };
 
@@ -39,6 +40,7 @@ export type AgentHarness = {
   requests(method?: string): Promise<Array<Record<string, any>>>;
   callAgent(method: string, ...args: unknown[]): Promise<any>;
   createDelegation(userId: string, permissions: string[]): string;
+  setApprovalResponder(delegation: string, approved: boolean): Promise<void>;
   dispose(): Promise<void>;
 };
 
@@ -64,7 +66,7 @@ function tomlString(value: string): string {
 export async function createAgentHarness(options: {
   scenario?: Scenario;
   agentConfig?: Pick<PluginConfig, "allowUnmediatedNativeTools">;
-  codexConfig?: Pick<PluginConfig, "allowNativeTools" | "nativeSandbox">;
+  codexConfig?: Pick<PluginConfig, "allowNativeTools" | "nativeSandbox" | "disabledTools">;
 } = {}): Promise<AgentHarness> {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-agent-test-"));
   const home = join(root, "home");
@@ -92,6 +94,7 @@ export async function createAgentHarness(options: {
     `codexPath = ${tomlString(fakeCli)}`,
     ...(options.codexConfig?.allowNativeTools === undefined ? [] : [`allowNativeTools = ${options.codexConfig.allowNativeTools}`]),
     ...(options.codexConfig?.nativeSandbox === undefined ? [] : [`nativeSandbox = ${tomlString(options.codexConfig.nativeSandbox)}`]),
+    ...(options.codexConfig?.disabledTools === undefined ? [] : [`disabledTools = ${JSON.stringify(options.codexConfig.disabledTools)}`]),
     ...(options.agentConfig?.allowUnmediatedNativeTools === undefined ? [] : ["", "[windline-agent]", `allowUnmediatedNativeTools = ${options.agentConfig.allowUnmediatedNativeTools}`]),
     "",
   ].join("\n");
@@ -104,8 +107,9 @@ export async function createAgentHarness(options: {
     name: "test-probe",
     entry: "probe.ts",
     want: ["inference@1", "agent@1"],
+    hooks: ["agent@1:AgentInteraction"],
   }));
-  await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext } from ${JSON.stringify(probeStateUrl)};\nexport default { init(context: unknown) { bindProbeContext(context); } };\n`);
+  await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext, respondToProbeInteraction } from ${JSON.stringify(probeStateUrl)};\nexport default { hooks: { "agent@1:AgentInteraction": { end(end: any) { void respondToProbeInteraction(end.envelope.data); } } }, init(context: unknown) { bindProbeContext(context); } };\n`);
 
   const { startCore } = await import(coreEntry) as { startCore(options: { home: string; scopeCallTimeoutMs?: number }): Promise<CoreRuntime> };
   const core = await startCore({ home, scopeCallTimeoutMs: 5000 });
@@ -129,6 +133,11 @@ export async function createAgentHarness(options: {
     createDelegation(userId, permissions) {
       const token = core.tokens.mint({ userId }).token;
       return core.tokens.signDelegation({ token, plugin: "windline-agent", permissions }).delegation;
+    },
+    async setApprovalResponder(delegation, approved) {
+      // Loaded by the test probe in the same Core process.
+      const probe = await import(pathToFileURL(join(repoRoot, "test/fixtures/probe-state.ts")).href);
+      probe.setApprovalResponder(delegation, approved);
     },
     async dispose() {
       await core.stop();
