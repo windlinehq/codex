@@ -23,6 +23,7 @@ import type {
   ModelInfo,
   ProviderCapabilities,
   ReasoningEffort,
+  SettingsPatch,
   TokenUsage,
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
@@ -35,11 +36,11 @@ import { disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToo
 
 const PROVIDER = "windline-codex";
 const DEFAULT_INTERACTION_TIMEOUT = 60_000;
+const DEFAULT_TOKEN_CAP = 16_000;
 const TURN_TIMEOUT = 10 * 60_000;
 const LOGIN_TIMEOUT = 10 * 60_000;
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const toolNamePattern = /^[a-zA-Z0-9_-]+$/;
-
 type Config = {
   codexPath?: string;
   modelProvider?: string;
@@ -269,6 +270,8 @@ export class WindlineCodex {
   private closed = false;
   private context?: PluginContext;
   private config: Config = {};
+  private handoffTokenCapOverride?: number;
+  private acceptingRuns = true;
   private cache?: SessionCache;
   private rpc?: CodexAppServer;
   private authFingerprint = "unknown";
@@ -310,6 +313,33 @@ export class WindlineCodex {
       if (typeof (methods as unknown as Record<string, unknown>)[name] !== "function") throw new Error(`Missing inference method: ${name}`);
     }
     return methods;
+  }
+
+  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+    return {
+      handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? DEFAULT_TOKEN_CAP,
+      handoffTokenCapDefault: this.config.handoffTokenCap ?? DEFAULT_TOKEN_CAP,
+      enabled: this.acceptingRuns,
+    };
+  }
+
+  applySettings(patch: SettingsPatch): void {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+      throw new TypeError("Unsupported runtime setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
+      (typeof patch.handoffTokenCap !== "number" || !Number.isSafeInteger(patch.handoffTokenCap) || patch.handoffTokenCap < 1_024 || patch.handoffTokenCap > 64_000)) {
+      throw new TypeError("Invalid handoff token cap.");
+    }
+    if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+      throw new TypeError("Invalid enabled setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap")) {
+      this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
+    }
+    if (Object.hasOwn(patch, "enabled")) {
+      this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
+    }
   }
 
   async close(): Promise<void> {
@@ -722,6 +752,7 @@ export class WindlineCodex {
         if (this.config.allowNativeTools !== true) throw new InferencePluginError("permission_denied", "Native Codex tools are disabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
+      if (!this.acceptingRuns) throw new InferencePluginError("provider_unavailable", "New Codex inference runs are disabled in provider settings.");
       if (opts.signal?.aborted) return finish({ reason: "cancelled", text: "" });
       const event: Record<string, unknown> = {
         provider: PROVIDER,
@@ -747,7 +778,7 @@ export class WindlineCodex {
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
           this.validateRequest(effective);
-          result = await this.executeRun(runId, call, effective, opts);
+          result = await this.executeRun(runId, call, effective, opts, this.settingsValues().handoffTokenCap);
         } catch (error) {
           const mapped = this.safeError(error);
           result = opts.signal?.aborted || mapped.code === "cancelled"
@@ -799,7 +830,7 @@ export class WindlineCodex {
     }
   }
 
-  private async executeRun(runId: string, call: CallInfo, req: InferenceRunRequest, opts: InferenceRunOptions): Promise<InferenceRunResult> {
+  private async executeRun(runId: string, call: CallInfo, req: InferenceRunRequest, opts: InferenceRunOptions, handoffTokenCap: number): Promise<InferenceRunResult> {
     const sessionId = req.handoff?.sessionId;
     const run = async (): Promise<InferenceRunResult> => {
       throwIfAborted(opts.signal);
@@ -823,7 +854,7 @@ export class WindlineCodex {
         let threadId: string | undefined;
         let imported: HandoffEntry[] = [];
         const historyOpts = {
-          tokenCap: this.config.handoffTokenCap,
+          tokenCap: handoffTokenCap,
           contextWindow: model.contextWindow ?? this.modelContextWindow.get(req.model),
           ...(record?.contextTokens ? { contextTokens: record.contextTokens } : {}),
           ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),

@@ -61,6 +61,10 @@ Naming any member of a group disables the whole group. For example, `"exec_comma
 
 The adapter applies the same settings to the private Codex profile and to new and resumed threads. Changing the effective tool set starts a fresh thread. Models can expose different subsets. Calls without native opt-in and compaction requests disable all configurable groups. The plugin keeps host hooks, bundled skills and memories isolated regardless of tool settings.
 
+## Runtime settings
+
+The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active turns, model discovery, and compaction continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-codex/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-codex.read` and `settings.providers.windline-codex.write`, delegated to this provider.
+
 When enabled, user questions go through `AgentInteraction`. Direct inference callers can supply `requestUserInput` for non-secret questions and `requestApproval` for permission requests. Secret questions remain unanswered.
 
 Check the copied manifests and config with Core:

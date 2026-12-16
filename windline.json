@@ -2,8 +2,12 @@
   "name": "windline-codex",
   "shortname": "codex",
   "entry": "src/index.ts",
-  "provides": ["inference@1"],
+  "provides": ["inference@1", "settings@1"],
   "want": ["secret@1"],
+  "permissions": [
+    "settings.providers.windline-codex.read",
+    "settings.providers.windline-codex.write"
+  ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
