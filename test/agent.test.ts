@@ -46,7 +46,11 @@ function provision(harness: AgentHarness, options: { ownerNative?: boolean; agen
   };
 }
 
-async function runTurn(harness: AgentHarness, access: ReturnType<typeof provision>) {
+async function runTurn(
+  harness: AgentHarness,
+  access: ReturnType<typeof provision>,
+  model: { provider: string; model: string; fast?: boolean } = { provider: "windline-codex", model: "gpt-5.2" },
+) {
   const project = await harness.callAgent("createProject", {
     name: "Codex end-to-end fixture",
     workspaceDir: harness.home,
@@ -54,7 +58,7 @@ async function runTurn(harness: AgentHarness, access: ReturnType<typeof provisio
   });
   const session = await harness.callAgent("createSession", {
     projectId: project.id,
-    model: { provider: "windline-codex", model: "gpt-5.2" },
+    model,
     delegation: access.delegation,
   });
   const submitted = await harness.callAgent("sendMessage", {
@@ -141,6 +145,31 @@ describe("windline-agent to windline-codex path", () => {
     expect(turnStart?.params).toMatchObject({
       sandboxPolicy: { type: "readOnly", networkAccess: false },
     });
+  });
+
+  it("forwards Fast mode from an Agent model reference to an eligible Codex model", async () => {
+    const harness = await start({
+      scenario: {
+        models: [{ id: "gpt-5.2", serviceTiers: [{ id: "priority", name: "Fast" }] }],
+        turns: [{ textDeltas: ["fast answer"] }, { textDeltas: ["standard answer"] }],
+      },
+      agentConfig: { allowUnmediatedNativeTools: true },
+      codexConfig: { allowNativeTools: true },
+    });
+    const access = provision(harness, { ownerNative: true, agentNative: true });
+
+    const { run } = await runTurn(harness, access, {
+      provider: "windline-codex",
+      model: "gpt-5.2",
+      fast: true,
+    });
+
+    expect(run).toMatchObject({ status: "completed", outcome: "completed" });
+    const standard = await runTurn(harness, access, { provider: "windline-codex", model: "gpt-5.2", fast: false });
+    expect(standard.run.status).toBe("completed");
+    const turns = await harness.requests("turn/start");
+    expect(turns[0]?.params).toMatchObject({ serviceTierForTurn: "priority" });
+    expect(turns[1]?.params).toMatchObject({ serviceTierForTurn: "default" });
   });
 
   it("fails closed with the default native-tool config", async () => {

@@ -118,6 +118,8 @@ describe("windline-codex app-server integration", () => {
       provider: "windline-codex",
       id: "gpt-5.2",
       supportsTools: true,
+      supportsFast: true,
+      metadata: { visibility: "list", hidden: false },
       efforts: expect.arrayContaining(["low", "medium", "high", "xhigh"]),
     });
 
@@ -152,6 +154,37 @@ describe("windline-codex app-server integration", () => {
     expect(messages.filter((message) => message.method === "model/list")).toHaveLength(2);
     expect((messages.find((message) => message.method === "model/list")?.params as Record<string, unknown>).cursor).toBeUndefined();
     expect(messages.some((message) => message.jsonrpc !== undefined)).toBe(false);
+  });
+
+  it("preserves upstream model visibility metadata without inferring visibility from model names", async () => {
+    const harness = await start({
+      withAgent: true,
+      scenario: {
+        models: [
+          { id: "auto-review", displayName: "Auto Review", hidden: true },
+          { id: "reserve", displayName: "Reserve", hidden: true },
+          { id: "unlisted-by-visibility", displayName: "Unlisted", visibility: "none" },
+          { id: "visible-model", displayName: "Visible model", visibility: "list" },
+        ],
+      },
+    });
+
+    const models = await harness.call("listModels") as Array<{ id: string; metadata?: Record<string, unknown> }>;
+    expect(models.map(({ id }) => id)).toEqual(["auto-review", "reserve", "unlisted-by-visibility", "visible-model"]);
+    expect(models.map(({ id, metadata }) => [id, metadata?.visibility, metadata?.hidden])).toEqual([
+      ["auto-review", "hide", true],
+      ["reserve", "hide", true],
+      ["unlisted-by-visibility", "none", true],
+      ["visible-model", "list", false],
+    ]);
+
+    const agentModels = await harness.callAgent("listModels") as Array<{ id: string; metadata?: Record<string, unknown> }>;
+    expect(agentModels.map(({ id, metadata }) => [id, metadata?.visibility])).toEqual([
+      ["auto-review", "hide"],
+      ["reserve", "hide"],
+      ["unlisted-by-visibility", "none"],
+      ["visible-model", "list"],
+    ]);
   });
 
   it("streams deltas, bridges dynamic tools, passes effort and fast tier, and declines unexpected native approvals", async () => {

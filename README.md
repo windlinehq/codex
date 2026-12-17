@@ -63,6 +63,8 @@ The adapter applies the same settings to the private Codex profile and to new an
 
 ## Runtime settings
 
+The model catalog includes hidden entries so saved sessions can still resolve them. Windline pickers use the provider’s visibility metadata and prioritize its default model. The Fast toggle uses the service tier advertised by each model, including `priority` on current Codex versions. Switching Fast off explicitly requests the standard tier.
+
 The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active turns, model discovery, and compaction continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-codex/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-codex.read` and `settings.providers.windline-codex.write`, delegated to this provider.
 
 When enabled, user questions go through `AgentInteraction`. Direct inference callers can supply `requestUserInput` for non-secret questions and `requestApproval` for permission requests. Secret questions remain unanswered.

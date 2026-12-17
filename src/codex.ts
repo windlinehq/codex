@@ -208,6 +208,12 @@ function jsonSchemaValidator(schema: Record<string, unknown>): (value: unknown) 
   }
 }
 
+function turnSpeed(model: ModelInfo, fast?: boolean) {
+  if (!model.supportsFast || fast === undefined) return {};
+  // "default" explicitly requests standard speed, including on priority-by-default models.
+  return { serviceTierForTurn: fast ? model.metadata?.fastTier : "default" };
+}
+
 function effortFor(model: ModelInfo | undefined, requested?: ReasoningEffort): ReasoningEffort | undefined {
   if (!requested) return undefined;
   const supported = (model?.efforts ?? []).filter((effort) => EFFORTS.includes(effort)).sort((a, b) => EFFORTS.indexOf(a) - EFFORTS.indexOf(b));
@@ -641,7 +647,11 @@ export class WindlineCodex {
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requirePermission(call, inferencePermissions.modelsRead);
+    const runBlockedReason = this.config.allowNativeTools !== true
+      ? "Codex requires windline-codex.allowNativeTools in config.toml."
+      : !this.acceptingRuns ? "New runs are paused. Enable them in Codex settings." : undefined;
     return {
+      ...(runBlockedReason ? { runBlockedReason } : {}),
       provider: PROVIDER,
       label: "Codex CLI",
       supportsStreaming: true,
@@ -686,14 +696,23 @@ export class WindlineCodex {
       cursor = nextCursor;
     } while (cursor);
     throwIfAborted(signal);
-    this.models = data.map((model) => {
+    this.models = data.map((model, pickerOrder) => {
       const efforts = Array.isArray(model.supportedReasoningEfforts)
         ? model.supportedReasoningEfforts.flatMap((effort) => isObject(effort) && typeof effort.reasoningEffort === "string" && EFFORTS.includes(effort.reasoningEffort as ReasoningEffort) ? [effort.reasoningEffort as ReasoningEffort] : [])
         : [];
       const serviceTiers = Array.isArray(model.serviceTiers) ? model.serviceTiers.filter(isObject) : [];
+      const tierIds = serviceTiers.map((tier) => tier.id);
+      const fastTier = tierIds.includes("priority") ? "priority"
+        : tierIds.includes("fast") ? "fast"
+        : Array.isArray(model.additionalSpeedTiers) && model.additionalSpeedTiers.includes("fast") ? "priority"
+        : undefined;
       const modalities = Array.isArray(model.inputModalities) ? model.inputModalities : [];
       const id = String(model.id ?? model.model ?? "");
       const contextWindow = Number(model.contextWindow ?? model.contextWindowTokens ?? model.maxContextTokens);
+      const rawVisibility = typeof model.visibility === "string" ? model.visibility.toLowerCase() : undefined;
+      const visibility = rawVisibility === "list" || rawVisibility === "hide" || rawVisibility === "none"
+        ? rawVisibility
+        : model.hidden === true ? "hide" : "list";
       return {
         provider: PROVIDER,
         id,
@@ -702,11 +721,14 @@ export class WindlineCodex {
         supportsStreaming: true,
         supportsStructuredOutput: true,
         supportsImages: modalities.some((modality) => String(modality).toLowerCase() === "image"),
-        supportsFast: serviceTiers.some((tier) => String(tier.id).toLowerCase() === "fast"),
+        supportsFast: !!fastTier,
         ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
         ...(efforts.length ? { efforts: [...new Set(efforts)] } : {}),
         metadata: {
-          hidden: model.hidden === true,
+          ...(fastTier ? { fastTier } : {}),
+          visibility,
+          pickerOrder,
+          hidden: visibility !== "list" || model.hidden === true,
           default: model.isDefault === true,
           serviceTiers: serviceTiers.map((tier) => ({ id: tier.id, name: tier.name })),
           ...(typeof model.description === "string" ? { description: model.description } : {}),
@@ -935,7 +957,7 @@ export class WindlineCodex {
               input,
               model: req.model,
               ...(requestedEffort ? { effort: requestedEffort } : {}),
-              ...(req.fast && model.supportsFast ? { serviceTierForTurn: "fast" } : {}),
+              ...turnSpeed(model, req.fast),
               ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
               ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
               approvalPolicy: "untrusted",
@@ -1097,7 +1119,7 @@ export class WindlineCodex {
         input,
         model: req.model,
         ...(effort ? { effort } : {}),
-        ...(req.fast && model.supportsFast ? { serviceTierForTurn: "fast" } : {}),
+        ...turnSpeed(model, req.fast),
         ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
         approvalPolicy: "untrusted",
         approvalsReviewer: "user",
