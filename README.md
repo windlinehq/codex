@@ -92,7 +92,7 @@ Headless setups can provide `apiKey`, name an environment variable with `apiKeyE
 
 ## Permissions for combined CLI and agent turns
 
-Core checks permissions at call time; plugin manifest declarations do not grant them. The Agent CLI runs as Core's `root` user, which owns projects and sessions created by the CLI. Grant that user:
+The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 
 | Permission | Use |
 | --- | --- |
@@ -105,63 +105,23 @@ Core checks permissions at call time; plugin manifest declarations do not grant 
 | `inference.providers.windline-codex.run` | Run the Codex provider. |
 | `inference.native_tools.use` | Required when native tools are enabled for the turn. |
 
-Attach `plugin:windline-agent` to a service user and grant it these permissions for the commands below:
-
-```text
-agent.projects.read
-agent.projects.write
-agent.sessions.create
-agent.sessions.*
-inference.models.read
-inference.run
-inference.providers.windline-codex.run
-inference.native_tools.use
-```
-
-The `agent.projects.read` and `agent.sessions.*` grants support the Agent CLI's project lookup and session send/resume paths. `inference.native_tools.use` is needed on both the `root` user and service user when native tools are enabled. The provider config below keeps native execution read-only.
-
-From this checkout, after copying the plugins and writing `config.toml`, grant the CLI owner and service principal through Core's host API:
+In a new home, create a dedicated Agent account once. Skip this step if the principal is already attached.
 
 ```sh
-bun - <<'TS'
-import { startCore } from "@windline/core";
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  bun ../core/bin/windline.ts user create windline-agent-service &&
+  bun ../core/bin/windline.ts principal attach plugin:windline-agent windline-agent-service
+```
 
-const home = process.env.WINDLINE_HOME;
-if (!home) throw new Error("Set WINDLINE_HOME before granting plugin permissions.");
-const core = await startCore({ home });
-try {
-  const serviceId = "windline-agent-service";
-  const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
-  if (core.permissions.resolvePrincipal("plugin:windline-agent") !== service.id) {
-    core.permissions.attachPrincipal("plugin:windline-agent", service.id);
-  }
+Confirm the binding with `bun ../core/bin/windline.ts principal resolve plugin:windline-agent`. If it points to the intended service account, grant the permissions for this example.
 
-  const serviceGrants = [
-    "agent.projects.read",
-    "agent.projects.write",
-    "agent.sessions.create",
-    "agent.sessions.*",
-    "inference.models.read",
-    "inference.run",
-    "inference.providers.windline-codex.run",
-    "inference.native_tools.use",
-  ];
-  const ownerGrants = [
-    "agent.projects.read",
-    "agent.projects.write",
-    "agent.sessions.create",
-    "agent.sessions.*",
-    "inference.models.read",
-    "inference.run",
-    "inference.providers.windline-codex.run",
-    "inference.native_tools.use",
-  ];
-  for (const permission of serviceGrants) core.permissions.grantUserPermission(service.id, permission);
-  for (const permission of ownerGrants) core.permissions.grantUserPermission("root", permission);
-} finally {
-  await core.stop();
-}
-TS
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  service="$(bun ../core/bin/windline.ts principal resolve plugin:windline-agent)" &&
+  bun ../core/bin/windline.ts permission grant "$service" \
+    agent.projects.read agent.projects.write agent.sessions.create 'agent.sessions.*' \
+    inference.models.read inference.run inference.providers.windline-codex.run inference.native_tools.use &&
+  bun ../core/bin/windline.ts permission check "$service" inference.providers.windline-codex.run
 ```
 
 Run the combined CLI flow from this checkout after authenticating the isolated Codex home or configuring an API key:
@@ -178,7 +138,7 @@ Continue from the previous answer.
 EOF
 ```
 
-Before enabling native tools, verify the relevant `core.permissions.check(...)` calls return `allowed: true` for the `root` user and `plugin:windline-agent`. A native run requires `windline-agent.allowUnmediatedNativeTools = true`, `windline-codex.allowNativeTools = true`, and `inference.native_tools.use` for both identities. The provider sandbox defaults to read-only; `workspace-write` is available only as an explicit provider setting.
+Check native tool access with `bun ../core/bin/windline.ts permission check "$service" inference.native_tools.use`. A native run requires `windline-agent.allowUnmediatedNativeTools = true`, `windline-codex.allowNativeTools = true`, and `inference.native_tools.use` for both identities. The provider sandbox defaults to read-only; `workspace-write` is available only as an explicit provider setting.
 
 The adapter uses Codex’s `untrusted` approval policy on new and resumed threads. When Codex asks to run a command, change a file, or obtain additional permissions, the provider forwards the request to `AgentInteraction`. Native actions that Codex permits without a prompt do not reach Agent. Windline provider tools always go through Agent approval at dispatch. A positive response approves only that request. Additional permission grants are returned to Codex with turn scope. Missing interaction surfaces, declined or timed-out responses, and stale or interrupted turns fail closed. Native tool permission grants and both configuration opt-ins are still required before Codex can make these requests.
 
