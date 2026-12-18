@@ -27,7 +27,7 @@ The plugin folders must be directories because Core discovers plugins from `plug
 
 ## Configuration and login
 
-Write this to `$WINDLINE_HOME/config.toml` to enable the native-tool path. Both opt-ins are required for Agent to run Codex. The provider's default sandbox is read-only.
+Write this to `$WINDLINE_HOME/config.toml` to enable the native-tool path. Both opt-ins are required for Agent to use native Codex tools. The provider's default sandbox is read-only.
 
 ```sh
 cat > "$WINDLINE_HOME/config.toml" <<'TOML'
@@ -42,6 +42,12 @@ nativeSandbox = "read-only"
 disabledTools = ["subagents", "web_search", "clock/sleep"]
 TOML
 ```
+
+### Windline tools only
+
+Set `disableCodexTools = true` in `[windline-codex]` and reload the plugin. It takes precedence over `allowNativeTools`. Agent can run without the native permission or opt-in. Direct requests that still ask for native tools are rejected. Agent controls which Windline tools it supplies. To expose only `tool_search` and `tool_call`, enable Agent discovery and defer all eligible tools.
+
+This option uses the bundled model catalog from **codex-cli 0.178.0**. The adapter writes a private copy with direct tool calls enabled and removes model-specific built-ins, including `apply_patch`. Only bundled models are available. The plugin refuses to start in this mode on other versions or if catalog preparation fails. Verify the new build with the local Responses test before extending support. This controls tool exposure and does not replace the sandbox.
 
 ### Built-in tool configuration
 
@@ -167,6 +173,6 @@ The combined CLI test runs `plugin codex models`, Agent project/session creation
 
 ## Limitations
 
-Windline tools use Codex app-server's experimental `dynamicTools` support. The built-in exclusions apply only to native Codex tools. Codex can expose additional model-specific tools even with all configurable groups disabled. The read-only sandbox limits file changes, and native operations follow Codex's own permission policy. The callback mediates only the three app-server approval methods listed above; unprompted Codex operations cannot be intercepted by this adapter.
+Windline tools use Codex app-server's experimental `dynamicTools` support. The built-in exclusions apply only to native Codex tools. Outside Windline-only mode, Codex can expose additional model-specific tools even with all configurable groups disabled. The read-only sandbox limits file changes, and native operations follow Codex's own permission policy. The callback mediates only the three app-server approval methods listed above; unprompted Codex operations cannot be intercepted by this adapter.
 
 The current app-server protocol has no per-turn `maxOutputTokens` option. Requests that set it return `invalid_request` rather than silently ignoring the limit.

@@ -22,6 +22,7 @@
       "interactionTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000 },
       "nativeSandbox": { "enum": ["read-only", "workspace-write"] },
       "allowNativeTools": { "type": "boolean" },
+      "disableCodexTools": { "type": "boolean", "description": "Expose only caller tools with the verified Codex CLI and its bundled models. Overrides allowNativeTools." },
       "disabledTools": {
         "type": "array",
         "description": "Disable built-ins by name or group. Shell commands and stdin share a switch, as do subagent tools and user input variants.",

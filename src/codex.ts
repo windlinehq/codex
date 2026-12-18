@@ -31,6 +31,7 @@ import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import { SessionCache, canResume, missedHistory, type SessionRecord } from "./session.js";
 import { historyItems, turnInput } from "./handoff.js";
 import { asInferenceError, InferencePluginError } from "./errors.js";
+import { prepareToolFreeCatalog } from "./catalog.js";
 import { CodexAppServer, type RpcMessage } from "./rpc.js";
 import { disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToolSettings } from "./native.js";
 
@@ -52,6 +53,7 @@ type Config = {
   interactionTimeoutMs?: number;
   nativeSandbox?: "read-only" | "workspace-write";
   allowNativeTools?: boolean;
+  disableCodexTools?: boolean;
   disabledTools?: string[];
 };
 
@@ -343,6 +345,7 @@ export class WindlineCodex {
   private authPromise?: Promise<void>;
   private apiKeyLoginAttempted = false;
   private models?: ModelInfo[];
+  private toolFreeCatalog?: Awaited<ReturnType<typeof prepareToolFreeCatalog>>;
   private disabledGroups = disabledToolGroups();
   private modelContextWindow = new Map<string, number>();
   private readonly activeTurns = new Map<string, TurnState>();
@@ -545,6 +548,9 @@ export class WindlineCodex {
     const processHome = join(sessionRoot, "process-home");
     await this.ensurePrivateDirectory(processHome);
     const hasApiKey = Boolean(this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret);
+    if (this.config.disableCodexTools === true) {
+      this.toolFreeCatalog = await prepareToolFreeCatalog(this.config.codexPath || "codex", codexHome, scratch);
+    }
     const configHandle = await open(join(codexHome, "config.toml"),
       fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
     try {
@@ -553,7 +559,7 @@ export class WindlineCodex {
       "project_doc_max_bytes = 0",
       "project_doc_fallback_filenames = []",
       "model_auto_compact_token_limit = 2147483647",
-      ...Object.entries(nativeToolSettings(this.disabledGroups, this.config.allowNativeTools === true))
+      ...Object.entries(this.toolSettings(this.config.allowNativeTools === true))
         .map(([key, value]) => `${key} = ${JSON.stringify(value)}`),
       "check_for_update_on_startup = false",
       ...(hasApiKey ? ['cli_auth_credentials_store = "ephemeral"'] : []),
@@ -707,7 +713,7 @@ export class WindlineCodex {
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requirePermission(call, inferencePermissions.modelsRead);
-    const runBlockedReason = this.config.allowNativeTools !== true
+    const runBlockedReason = !this.toolFreeCatalog && this.config.allowNativeTools !== true
       ? "Codex requires windline-codex.allowNativeTools in config.toml."
       : !this.acceptingRuns ? "New runs are paused. Enable them in Codex settings." : undefined;
     return {
@@ -718,9 +724,9 @@ export class WindlineCodex {
       supportsTools: true,
       supportsStructuredOutput: true,
       supportsImages: true,
-      canDisableNativeTools: false,
-      nativeToolsDisabled: false,
-      unmediatedNativeTools: nativeToolCapabilities(this.disabledGroups, this.config.allowNativeTools === true),
+      canDisableNativeTools: !!this.toolFreeCatalog,
+      nativeToolsDisabled: !!this.toolFreeCatalog,
+      unmediatedNativeTools: this.toolFreeCatalog ? [] : nativeToolCapabilities(this.disabledGroups, this.config.allowNativeTools === true),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
       supportsNativeCompaction: true,
@@ -794,7 +800,7 @@ export class WindlineCodex {
           ...(typeof model.description === "string" ? { description: model.description } : {}),
         },
       } satisfies ModelInfo;
-    }).filter((model) => model.id.length > 0);
+    }).filter((model) => model.id.length > 0 && (!this.toolFreeCatalog || this.toolFreeCatalog.models.has(model.id)));
     return this.models;
   }
 
@@ -840,7 +846,7 @@ export class WindlineCodex {
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools) {
-        if (this.config.allowNativeTools !== true) throw new InferencePluginError("permission_denied", "Native Codex tools are disabled by provider configuration.");
+        if (this.toolFreeCatalog || this.config.allowNativeTools !== true) throw new InferencePluginError("permission_denied", "Native Codex tools are disabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
       if (!this.acceptingRuns) throw new InferencePluginError("provider_unavailable", "New Codex inference runs are disabled in provider settings.");
@@ -1137,12 +1143,34 @@ export class WindlineCodex {
     return params;
   }
 
+  private toolSettings(allowNative: boolean) {
+    if (!this.toolFreeCatalog) return nativeToolSettings(this.disabledGroups, allowNative);
+    return {
+      ...nativeToolSettings(this.disabledGroups, false),
+      model_catalog_json: this.toolFreeCatalog.path,
+      "features.goals": false,
+      "features.apps": false,
+      "features.plugins": false,
+      "features.image_generation": false,
+      "features.in_app_local_automation": false,
+      "features.standalone_web_search": false,
+      "features.code_mode": false,
+      "features.code_mode_only": false,
+      "features.send_message_to_user_async": false,
+      "features.current_time_reminder": false,
+      "features.request_permissions_tool": false,
+      "features.config_tools": false,
+      "features.token_budget": false,
+      "features.deferred_executor": false,
+    };
+  }
+
   private codexConfigOverrides(allowNative: boolean): Record<string, unknown> {
     return {
       "project_doc_max_bytes": 0,
       "project_doc_fallback_filenames": [],
       "model_auto_compact_token_limit": 2147483647,
-      ...nativeToolSettings(this.disabledGroups, allowNative),
+      ...this.toolSettings(allowNative),
       "skills.include_instructions": false,
       "skills.bundled.enabled": false,
       "memories.generate_memories": false,
@@ -1794,7 +1822,7 @@ export class WindlineCodex {
     try {
       this.requirePermission(call, inferencePermissions.run);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER));
-      if (!req || !req.handoff || !req.model || req.instructions) return { status: "unavailable" };
+      if (!req || !req.handoff || !req.model || req.instructions || (this.toolFreeCatalog && !this.toolFreeCatalog.models.has(req.model))) return { status: "unavailable" };
       throwIfAborted(opts.signal);
       const rpc = await abortable(this.ensureServer(), opts.signal);
       const sessionId = req.handoff.sessionId;
@@ -1944,7 +1972,7 @@ export class WindlineCodex {
       sandbox: this.sandboxFor(nativeTools),
       approvalPolicy: "untrusted",
       nativeToolConfig: this.config.allowNativeTools === true,
-      toolSettings: nativeToolSettings(this.disabledGroups, nativeTools),
+      toolSettings: this.toolSettings(nativeTools),
     }));
   }
 

@@ -102,7 +102,7 @@ import { spawn } from "node:child_process";
 const cliPath = ${JSON.stringify(options.cliPath)};
 const tracePath = ${JSON.stringify(options.tracePath)};
 const configOverrides = ${JSON.stringify(configOverrides)}.flatMap((value) => ["-c", value]);
-const child = spawn(cliPath, [...process.argv.slice(2), ...configOverrides], {
+const child = spawn(cliPath, [...process.argv.slice(2), ...(process.argv[2] === "app-server" ? configOverrides : [])], {
   cwd: process.cwd(),
   env: { ...process.env, CODEX_DISABLE_TELEMETRY: "1" },
   stdio: ["pipe", "pipe", "pipe"],
@@ -154,6 +154,7 @@ child.on("error", (error) => {
   process.exitCode = 1;
 });
 child.on("close", (code, signal) => {
+  process.stdin.destroy();
   recordClient.flush();
   recordServer.flush();
   process.exitCode = code ?? (signal ? 1 : 0);
@@ -173,6 +174,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
   let harness: TestHarness | undefined;
   await writeFile(tracePath, "");
 
+  let bridgeProbe = false;
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
@@ -193,12 +195,12 @@ liveTest("drives the plugin through the installed app-server and local Responses
       });
       const requestIndex = requests.length - 1;
       const responseId = `resp_windline_offline_${requestIndex + 1}`;
-      const output = requestIndex === 0
+      const output = requestIndex === 0 || bridgeProbe
         ? {
             type: "function_call",
             id: "fc_windline_offline",
             call_id: "call_windline_offline",
-            name: "windline_offline_lookup",
+            name: bridgeProbe ? "tool_search" : "windline_offline_lookup",
             arguments: JSON.stringify({ query: "windline" }),
           }
         : {
@@ -210,6 +212,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
               text: requestIndex === 1 ? "OFFLINE_OK" : requestIndex === 2 ? "OFFLINE_RESUME_OK" : "OFFLINE_DEFAULT_MODEL_OK",
             }],
           };
+      bridgeProbe = false;
       const events = [
         { type: "response.created", response: { id: responseId } },
         { type: "response.output_item.done", item: output },
@@ -457,6 +460,55 @@ liveTest("drives the plugin through the installed app-server and local Responses
     });
     expect(optedOut.reason).toBe("stop");
     expect(objectNames(requests.at(-1)?.body.tools)).toEqual(["apply_patch"]);
+
+    await harness.dispose();
+    harness = await createHarness({ codexPath: wrapperPath, pluginConfig: { disableCodexTools: true, allowNativeTools: true } });
+    harness.enableTestPermissions();
+    const restrictedCapabilities = await harness.call("getCapabilities");
+    expect(restrictedCapabilities).toMatchObject({
+      canDisableNativeTools: true, nativeToolsDisabled: true, unmediatedNativeTools: [],
+    });
+    expect(restrictedCapabilities.runBlockedReason).toBeUndefined();
+    const bundled = await harness.call("listModels");
+    expect(bundled.length).toBeGreaterThan(0);
+    const helpers = ["tool_search", "tool_call"].map(name => ({ ...specification, name }));
+    const calls: string[] = [];
+    for (const { id } of bundled) {
+      const before = requests.length;
+      bridgeProbe = id === modelId;
+      const result = await harness.call("run", {
+        model: id, runId: "helpers-" + id,
+        handoff: handoff("helpers-" + id, [defaultInput], "live-default-user", { tools: helpers }),
+      }, { tools: {
+        list: () => helpers,
+        async call(_callId: string, name: string) {
+          calls.push(name);
+          return { content: [{ type: "text", text: "fixture result" }] };
+        },
+      } });
+      expect(result.reason).toBe("stop");
+      expect(requests.length).toBeGreaterThan(before);
+      for (const { body } of requests.slice(before)) {
+        const extra = Array.isArray(body.input) ? body.input.filter(item => item.type === "additional_tools") : [];
+        const visible = [...(Array.isArray(body.tools) ? body.tools : []), ...extra.flatMap(item => item.tools)];
+        const functions = visible.flatMap(tool => tool.type === "namespace" ? tool.tools : [tool]);
+        expect(functions.map(tool => [tool.type, tool.name]).sort()).toEqual([["function", "tool_call"], ["function", "tool_search"]]);
+      }
+    }
+    expect(calls).toEqual(["tool_search"]);
+    harness.enableNativeToolsPermission();
+    const invalid = await harness.call("run", {
+      allowNativeTools: true, model: modelId, runId: "cannot-override",
+      handoff: handoff("cannot-override", [defaultInput], "live-default-user"),
+    });
+    expect(invalid.error?.code).toBe("permission_denied");
+    const empty = await harness.call("run", {
+      model: defaultModelId, runId: "no-tools",
+      handoff: handoff("no-tools", [defaultInput], "live-default-user"),
+    });
+    expect(empty.reason).toBe("stop");
+    expect(requests.at(-1)?.body.tools ?? []).toEqual([]);
+    expect(additionalToolNames(requests.at(-1)?.body.input)).toEqual([]);
   } finally {
     await harness?.dispose();
     await close(server);
