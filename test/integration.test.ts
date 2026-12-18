@@ -234,6 +234,7 @@ describe("windline-codex app-server integration", () => {
       reasoningTokens: 2,
       cacheReadTokens: 3,
       contextTokens: 22,
+      contextWindow: 128000,
     });
     expect(events.filter((event) => event.type === "text_delta").map((event) => event.text).join("")).toBe("safe answer");
     expect(events.filter((event) => event.type === "reasoning_delta").map((event) => event.text).join("")).toBe("checking the fixture");
@@ -277,10 +278,10 @@ describe("windline-codex app-server integration", () => {
       scenario: {
         turns: [
           { approval: { params: {
-            command: "sh -c 'echo hi'",
+            command: ["curl", "--token", "fixture-secret", "API_TOKEN=env-secret", "https://user:pass@api.example.test/?api_key=query-secret"],
             cwd: "/workspace",
             reason: "needs shell access",
-            networkApprovalContext: { host: "api.example.test", port: 443 },
+            networkApprovalContext: { host: "api.example.test", port: 443, apiKey: "context-secret" },
             additionalPermissions: { network: { host: "api.example.test" } },
           } } },
           { approval: {
@@ -305,7 +306,11 @@ describe("windline-codex app-server integration", () => {
     }
 
     expect(approvals).toHaveLength(3);
-    expect(approvals[0].prompt).toContain("Command: sh -c 'echo hi'");
+    expect(approvals[0].prompt).toContain('Command: ["curl","--token","[REDACTED]","API_TOKEN=[REDACTED]","https://[REDACTED]@api.example.test/?api_key=[REDACTED]"]');
+    expect(approvals[0].prompt).not.toContain("fixture-secret");
+    expect(approvals[0].prompt).not.toContain("env-secret");
+    expect(approvals[0].prompt).not.toContain("query-secret");
+    expect(approvals[0].prompt).not.toContain("context-secret");
     expect(approvals[0].prompt).toContain("Working directory: /workspace");
     expect(approvals[0].prompt).toContain("Network approval context: {\"host\":\"api.example.test\",\"port\":443}");
     expect(approvals[0].prompt).toContain("Additional permissions: {\"network\":{\"host\":\"api.example.test\"}}");
@@ -314,6 +319,23 @@ describe("windline-codex app-server integration", () => {
     expect(approvals[1].prompt).toContain('Affected files: ["/workspace/out.txt"]');
     expect(approvals[2].prompt).toContain("any additional permission grant is limited to this turn");
     expect(approvals.every((request) => request.metadata?.scope === "turn")).toBe(true);
+    expect(approvals.map((request) => request.metadata?.nativeTool)).toEqual(["command", "fileChange", "permissions"]);
+    expect(approvals[0].metadata).toMatchObject({
+      approvalScope: "request",
+      command: ["curl", "--token", "[REDACTED]", "API_TOKEN=[REDACTED]", "https://[REDACTED]@api.example.test/?api_key=[REDACTED]"],
+      cwd: "/workspace",
+      networkApprovalContext: { host: "api.example.test", port: 443 },
+      additionalPermissions: { network: { host: "api.example.test" } },
+    });
+    expect(approvals[1].metadata).toMatchObject({ approvalScope: "request", grantRoot: "/workspace", affectedFiles: ["/workspace/out.txt"] });
+    expect(approvals[2].metadata).toMatchObject({
+      approvalScope: "request",
+      permissions: { network: { host: "example.test" } },
+    });
+    expect(JSON.stringify(approvals.map((request) => request.metadata))).not.toContain("fixture-secret");
+    expect(JSON.stringify(approvals.map((request) => request.metadata))).not.toContain("env-secret");
+    expect(JSON.stringify(approvals.map((request) => request.metadata))).not.toContain("query-secret");
+    expect(JSON.stringify(approvals.map((request) => request.metadata))).not.toContain("context-secret");
 
     const log = await harness.readLog();
     const approvalRequests = log.filter((item) => item.direction === "server" && String(item.message.method).endsWith("requestApproval"));
@@ -321,6 +343,81 @@ describe("windline-codex app-server integration", () => {
     expect(replies[0]).toEqual({ decision: "accept" });
     expect(replies[1]).toEqual({ decision: "accept" });
     expect(replies[2]).toEqual({ permissions: { network: { host: "example.test" } }, scope: "turn" });
+  });
+
+  it("shows the end of long commands and marks any omitted text", async () => {
+    const harness = await start({
+      pluginConfig: { allowNativeTools: true },
+      scenario: { turns: [{ approval: { params: { command: `echo ${"x".repeat(5000)} && echo final` } } }] },
+    });
+    harness.enableNativeToolsPermission();
+    let prompt = "";
+    await harness.call("run", runRequest({ allowNativeTools: true }), {
+      requestApproval: async (request: { prompt: string }) => { prompt = request.prompt; return false; },
+    });
+    expect(prompt).toContain("characters omitted");
+    expect(prompt).toContain("&& echo final");
+  });
+
+  it("forwards nullable file-change fields and network-only approvals from the app-server", async () => {
+    const harness = await start({
+      pluginConfig: { allowNativeTools: true },
+      scenario: { turns: [
+        { approval: {
+          method: "item/fileChange/requestApproval",
+          item: { id: "approval-item", type: "fileChange", changes: [{ path: "/workspace/new.txt" }] },
+          params: { grantRoot: null, reason: null },
+        } },
+        { approval: { params: {
+          command: null, cwd: null, networkApprovalContext: { host: "api.example.test", protocol: "https" },
+        } } },
+      ] },
+    });
+    harness.enableNativeToolsPermission();
+    const asked: unknown[] = [];
+    for (const runId of ["patch", "network"]) {
+      await harness.call("run", runRequest({ runId, allowNativeTools: true }), {
+        requestApproval: async (request: { metadata?: Record<string, unknown> }) => { asked.push(request.metadata); return true; },
+      });
+    }
+    expect(asked).toMatchObject([
+      { nativeTool: "fileChange", affectedFiles: ["/workspace/new.txt"] },
+      { nativeTool: "network", networkApprovalContext: { host: "api.example.test", protocol: "https" } },
+    ]);
+  });
+
+  it("declines malformed and stale native approval requests without asking or granting", async () => {
+    const harness = await start({
+      pluginConfig: { allowNativeTools: true },
+      scenario: { turns: [
+        { approval: { params: { command: [] } } },
+        { approval: {
+          method: "item/fileChange/requestApproval",
+          params: { grantRoot: "/workspace", reason: "missing file item" },
+        } },
+        { approval: { method: "item/permissions/requestApproval", params: { permissions: {} } } },
+        { approval: { params: { turnId: "stale-turn" } } },
+      ] },
+    });
+    harness.enableNativeToolsPermission();
+    const asked: unknown[] = [];
+    const requestApproval = async (request: unknown) => {
+      asked.push(request);
+      return true;
+    };
+
+    for (let index = 0; index < 4; index++) {
+      await harness.call("run", runRequest({ runId: `invalid-approval-${index}`, allowNativeTools: true }), { requestApproval });
+    }
+
+    expect(asked).toHaveLength(0);
+    const replies = (await harness.readLog()).filter((entry) => entry.direction === "server-result" && entry.message.kind === "approval");
+    expect(replies.map((entry) => entry.message.result)).toEqual([
+      { decision: "decline" },
+      { decision: "decline" },
+      { permissions: {}, scope: "turn" },
+      { decision: "decline" },
+    ]);
   });
 
   it("applies the selected exclusions to the private profile and capability report", async () => {

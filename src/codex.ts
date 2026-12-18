@@ -27,7 +27,7 @@ import type {
   TokenUsage,
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
-import { inferencePermissions } from "@windline/sdk";
+import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import { SessionCache, canResume, missedHistory, type SessionRecord } from "./session.js";
 import { historyItems, turnInput } from "./handoff.js";
 import { asInferenceError, InferencePluginError } from "./errors.js";
@@ -122,6 +122,62 @@ function stable(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+const secretField = /(?:secret|token|password|passwd|credential|authorization|api[-_]?key|private[-_]?key|cookie)/i;
+
+function redactSensitiveText(value: string): string {
+  return value
+    .replace(/\b(Bearer|Basic)\s+[^\s"']+/gi, "$1 [REDACTED]")
+    .replace(/((?:--?)?(?:api[-_]?key|access[-_]?token|auth(?:orization)?|client[-_]?secret|credential|password|passwd|private[-_]?key|secret|token)(?:=|\s*:\s*|\s+))(["']?)[^\s"',;&]+\2/gi, "$1[REDACTED]")
+    .replace(/((?:^|\s)[A-Z0-9_]*(?:API_KEY|AUTH|CREDENTIAL|PASSWORD|PASSWD|SECRET|TOKEN)[A-Z0-9_]*=)(["']?)[^\s"']+\2/gi, "$1[REDACTED]")
+    .replace(/([?&](?:access_token|api_key|auth|key|password|secret|signature|token)=)[^&#\s]*/gi, "$1[REDACTED]")
+    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1[REDACTED]@");
+}
+
+function decisionText(value: string): string {
+  const safe = redactSensitiveText(value);
+  if (safe.length <= 4096) return safe;
+  // Make omissions explicit and preserve trailing shell operations for review.
+  return `${safe.slice(0, 2000)} … [${safe.length - 4000} characters omitted] … ${safe.slice(-2000)}`;
+}
+
+function safeDecisionValue(value: unknown, parentKey = "", depth = 0): unknown {
+  if (secretField.test(parentKey) || depth > 8) return undefined;
+  if (typeof value === "string") return decisionText(value);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
+  if (Array.isArray(value)) {
+    const items = value.slice(0, 100).map((entry) => safeDecisionValue(entry, parentKey, depth + 1));
+    if (value.length > 100) items.push(`[${value.length - 100} more items omitted]`);
+    return items;
+  }
+  if (!isObject(value)) return undefined;
+  const result: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value).slice(0, 100)) {
+    if (secretField.test(key)) continue;
+    const safe = safeDecisionValue(entry, key, depth + 1);
+    if (safe !== undefined) result[key] = safe;
+  }
+  return result;
+}
+
+function safeCommand(value: unknown): string | string[] | undefined {
+  if (typeof value === "string" && value.trim()) return decisionText(value);
+  if (Array.isArray(value) && value.length > 0 && value.length <= 100 && typeof value[0] === "string" && value[0].trim() &&
+      value.every((part) => typeof part === "string")) {
+    const parts = value.map((part) => decisionText(part as string));
+    for (let index = 0; index < parts.length; index++) {
+      if (/^--?(?:api[-_]?key|access[-_]?token|auth(?:orization)?|client[-_]?secret|credential|password|passwd|private[-_]?key|secret|token)$/i.test(parts[index]) && index + 1 < parts.length) {
+        parts[index + 1] = "[REDACTED]";
+      }
+    }
+    return parts;
+  }
+  return undefined;
+}
+
+function nonEmptyObject(value: unknown): value is Record<string, unknown> {
+  return isObject(value) && Object.keys(value).length > 0;
+}
+
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
   try { callback?.(event); } catch { /* A consumer callback must not break protocol settlement. */ }
 }
@@ -190,8 +246,8 @@ function textFromContent(content: unknown): string {
 }
 
 function displayValue(value: unknown): string {
-  if (typeof value === "string") return value;
-  return stable(value);
+  const safe = safeDecisionValue(value);
+  return typeof safe === "string" ? safe : stable(safe);
 }
 
 function optionalDetail(label: string, value: unknown): string[] {
@@ -306,6 +362,10 @@ export class WindlineCodex {
     const plugin = new WindlineCodex();
     await plugin.initialize(context);
     return plugin;
+  }
+
+  private warn(message: string): void {
+    try { this.context?.log(message); } catch { /* Diagnostics must not interrupt a run. */ }
   }
 
   scope(): InferenceScopeProvider {
@@ -751,10 +811,19 @@ export class WindlineCodex {
 
   private async run(call: CallInfo, original: InferenceRunRequest, opts: InferenceRunOptions): Promise<InferenceRunResult> {
     const runId = original.runId ?? randomUUID();
+    const started = performance.now();
     let finished = false;
     const finish = (result: InferenceRunResult): InferenceRunResult => {
       if (finished) return result;
       finished = true;
+      if (result.reason === "error") {
+        const code = result.error?.code;
+        const category = typeof code === "string" && Object.hasOwn(INFERENCE_ERROR_CODES, code) ? code : "unknown";
+        // Only correlate Windline-generated UUIDs. Callers can supply arbitrary strings.
+        const id = runId;
+        const run = typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? ` run=${id}` : "";
+        this.warn(`Inference failed${run} code=${category} retryable=${result.error?.retryable === true} elapsedMs=${Math.round(performance.now() - started)}`);
+      }
       safeCallback(opts.onEvent, {
         type: "finish",
         reason: result.reason,
@@ -904,6 +973,9 @@ export class WindlineCodex {
             }
           } catch {
             if (opts.signal?.aborted) throw cancelledError();
+            this.warn(injectionAttempted
+              ? "History injection failed on resume. Starting a fresh thread."
+              : "Thread resume failed. Starting a fresh thread.");
             if (injectionAttempted) await this.cache!.delete(sessionId);
             threadId = undefined;
             record = undefined;
@@ -1322,6 +1394,7 @@ export class WindlineCodex {
 
   private onRpcMessage(message: RpcMessage): void {
     if (message.method === "$process/error") {
+      this.warn("App-server failed. Clearing authentication and model caches.");
       const failure = new InferencePluginError("provider_unavailable", "Codex app-server process failed.", true);
       this.authReady = false;
       this.authFingerprint = "unknown";
@@ -1364,7 +1437,7 @@ export class WindlineCodex {
       this.authReady = false;
       this.models = undefined;
       this.modelContextWindow.clear();
-      if (!this.cliLoginInProgress) void this.ensureAuth(true).catch(() => {});
+      if (!this.cliLoginInProgress) void this.ensureAuth(true).catch(() => this.warn("Background authentication refresh failed."));
       return;
     }
     const params = isObject(message.params) ? message.params : undefined;
@@ -1458,6 +1531,10 @@ export class WindlineCodex {
   private onUsage(state: TurnState, value: Record<string, unknown>): void {
     const total = isObject(value.total) ? value.total : {};
     const last = isObject(value.last) ? value.last : {};
+    if (typeof value.modelContextWindow === "number" && value.modelContextWindow > 0) {
+      state.contextWindow = value.modelContextWindow;
+      this.modelContextWindow.set(state.req.model, value.modelContextWindow);
+    }
     const usage: TokenUsage = {
       inputTokens: Number(total.inputTokens ?? 0),
       outputTokens: Number(total.outputTokens ?? 0),
@@ -1465,13 +1542,9 @@ export class WindlineCodex {
       ...(typeof total.cachedInputTokens === "number" ? { cacheReadTokens: total.cachedInputTokens } : {}),
       ...(typeof total.cacheWriteInputTokens === "number" ? { cacheWriteTokens: total.cacheWriteInputTokens } : {}),
       ...(typeof last.totalTokens === "number" ? { contextTokens: last.totalTokens } : {}),
+      ...(state.contextWindow ? { contextWindow: state.contextWindow } : {}),
     };
     state.usage = usage;
-    if (typeof value.modelContextWindow === "number") {
-      state.contextWindow = value.modelContextWindow;
-      const modelId = state.req.model;
-      this.modelContextWindow.set(modelId, value.modelContextWindow);
-    }
     safeCallback(state.opts.onEvent, { type: "usage", usage });
   }
 
@@ -1536,13 +1609,14 @@ export class WindlineCodex {
   private async onServerRequest(message: RpcMessage): Promise<unknown> {
     const params = isObject(message.params) ? message.params : {};
     if (message.method === "item/tool/call") return this.handleDynamicTool(params);
-    if (message.method === "item/commandExecution/requestApproval" || message.method === "item/fileChange/requestApproval") {
+    if (message.method === "item/commandExecution/requestApproval" ||
+        message.method === "item/fileChange/requestApproval" ||
+        message.method === "item/permissions/requestApproval") {
       const approved = await this.requestNativeApproval(message.method, params);
+      if (message.method === "item/permissions/requestApproval") {
+        return { permissions: approved && isObject(params.permissions) ? params.permissions : {}, scope: "turn" };
+      }
       return { decision: approved ? "accept" : "decline" };
-    }
-    if (message.method === "item/permissions/requestApproval") {
-      const approved = await this.requestNativeApproval(message.method, params);
-      return { permissions: approved && isObject(params.permissions) ? params.permissions : {}, scope: "turn" };
     }
     if (message.method === "item/tool/requestUserInput") return this.requestUserInput(params);
     if (message.method === "mcpServer/elicitation/request") return { action: "decline", content: null, _meta: null };
@@ -1594,19 +1668,37 @@ export class WindlineCodex {
     const callback = state?.opts.requestApproval;
     if (!state || !callback || typeof params.itemId !== "string") return false;
     if (method === "item/commandExecution/requestApproval" && this.disabledGroups.has("shell")) return false;
-    if (method === "item/permissions/requestApproval" && !isObject(params.permissions)) return false;
+    const commandRequest = method === "item/commandExecution/requestApproval";
+    const command = commandRequest ? safeCommand(params.command) : undefined;
+    const amendment = commandRequest ? safeCommand(params.proposedExecpolicyAmendment) : undefined;
+    const affectedFiles = method === "item/fileChange/requestApproval" ? state.pendingFilePaths.get(params.itemId) : undefined;
+    // Managed network approvals omit both command and cwd. Keep their Auto
+    // rule distinct so allowing commands never implicitly grants network access.
+    const network = commandRequest && params.networkApprovalContext != null && params.command == null;
+    if (network) {
+      const context = params.networkApprovalContext;
+      if (!isObject(context) || typeof context.host !== "string" || !context.host.trim() ||
+          typeof context.protocol !== "string" || !context.protocol.trim()) return false;
+    } else if (commandRequest && (!command || typeof params.cwd !== "string" || !params.cwd.trim())) return false;
+    if (method === "item/fileChange/requestApproval" && (!affectedFiles?.length || affectedFiles.some((path) => !path.trim()) ||
+        (params.grantRoot != null && (typeof params.grantRoot !== "string" || !params.grantRoot.trim())))) return false;
+    if (method === "item/permissions/requestApproval" && !nonEmptyObject(params.permissions)) return false;
+    if (params.reason != null && typeof params.reason !== "string") return false;
+    if (commandRequest && params.kind != null && params.kind !== "command" && params.kind !== "writeStdin") return false;
 
-    const kind = method === "item/commandExecution/requestApproval" ? "command execution"
+    const kind = network ? "network access" : commandRequest ? "command execution"
       : method === "item/fileChange/requestApproval" ? "file change" : "additional permissions";
+    const nativeTool = network ? "network" : commandRequest ? "command"
+      : method === "item/fileChange/requestApproval" ? "fileChange" : "permissions";
     const details = method === "item/commandExecution/requestApproval"
       ? [
           ...optionalDetail("Action kind", params.kind),
-          ...optionalDetail("Command", params.command),
+          ...optionalDetail("Command", command),
           ...optionalDetail("Working directory", params.cwd),
           ...optionalDetail("Codex reason", params.reason),
           ...optionalDetail("Network approval context", params.networkApprovalContext),
           ...optionalDetail("Additional permissions", params.additionalPermissions),
-          ...optionalDetail("Proposed execution policy amendment", params.proposedExecpolicyAmendment),
+          ...optionalDetail("Proposed execution policy amendment", amendment),
           ...optionalDetail("Proposed network policy amendments", params.proposedNetworkPolicyAmendments),
         ]
       : method === "item/fileChange/requestApproval"
@@ -1629,11 +1721,26 @@ export class WindlineCodex {
         toolCallId: itemId,
         metadata: {
           provider: PROVIDER,
+          nativeTool,
           requestType: method,
           threadId,
           turnId,
           itemId,
           scope: "turn",
+          approvalScope: "request",
+          ...(method === "item/commandExecution/requestApproval" ? {
+            actionKind: typeof params.kind === "string" ? safeDecisionValue(params.kind) : "command",
+            ...(command ? { command, cwd: safeDecisionValue(params.cwd) } : {}),
+            ...(params.networkApprovalContext !== undefined ? { networkApprovalContext: safeDecisionValue(params.networkApprovalContext) } : {}),
+            ...(params.additionalPermissions !== undefined ? { additionalPermissions: safeDecisionValue(params.additionalPermissions) } : {}),
+            ...(amendment ? { proposedExecpolicyAmendment: amendment } : {}),
+            ...(params.proposedNetworkPolicyAmendments !== undefined ? { proposedNetworkPolicyAmendments: safeDecisionValue(params.proposedNetworkPolicyAmendments) } : {}),
+          } : method === "item/fileChange/requestApproval" ? {
+            ...(typeof params.grantRoot === "string" ? { grantRoot: safeDecisionValue(params.grantRoot) } : {}),
+            affectedFiles: safeDecisionValue(affectedFiles),
+          } : {
+            permissions: safeDecisionValue(params.permissions),
+          }),
         },
       }, state.controller.signal)), state.controller.signal);
       return approved === true && this.nativeInteractionTurn(params) === state;
@@ -1664,6 +1771,7 @@ export class WindlineCodex {
       result = await abortable(Promise.resolve().then(() => state.opts.tools!.call(callId, name, input, state.controller.signal)), state.controller.signal);
     } catch (error) {
       if (state.terminal || state.settled) return { errorMessage: "The Codex turn ended before the tool completed.", success: false };
+      this.warn("Tool bridge call failed.");
       result = { content: [{ type: "text", text: error instanceof Error ? error.message : "Tool call failed." }], isError: true };
     }
     if (state.terminal || state.settled) return { errorMessage: "The Codex turn ended before the tool completed.", success: false };
@@ -1720,6 +1828,7 @@ export class WindlineCodex {
           }, { signal: opts.signal });
         } catch {
           if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
+          this.warn("Thread resume failed during native compaction.");
           return { status: "unavailable" };
         }
         let resolveDone!: () => void;

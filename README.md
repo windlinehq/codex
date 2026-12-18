@@ -140,7 +140,18 @@ EOF
 
 Check native tool access with `bun ../core/bin/windline.ts permission check "$service" inference.native_tools.use`. A native run requires `windline-agent.allowUnmediatedNativeTools = true`, `windline-codex.allowNativeTools = true`, and `inference.native_tools.use` for both identities. The provider sandbox defaults to read-only; `workspace-write` is available only as an explicit provider setting.
 
-The adapter uses Codex’s `untrusted` approval policy on new and resumed threads. When Codex asks to run a command, change a file, or obtain additional permissions, the provider forwards the request to `AgentInteraction`. Native actions that Codex permits without a prompt do not reach Agent. Windline provider tools always go through Agent approval at dispatch. A positive response approves only that request. Additional permission grants are returned to Codex with turn scope. Missing interaction surfaces, declined or timed-out responses, and stale or interrupted turns fail closed. Native tool permission grants and both configuration opt-ins are still required before Codex can make these requests.
+The adapter sets Codex’s `approvalPolicy = "untrusted"` and `approvalsReviewer = "user"` on new threads, resumed threads, and turns. These app-server settings were verified with codex-cli 0.178.0. Every supported native approval request is sent to `requestApproval`; a positive response approves only that request. Callback metadata always includes `nativeTool` with one of these stable values:
+
+| `metadata.nativeTool` | Codex request | Decision details passed to the callback |
+| --- | --- | --- |
+| `command` | `item/commandExecution/requestApproval` | Command, working directory, action kind, network approval context, additional permissions, and proposed policy amendments when present. |
+| `network` | `item/commandExecution/requestApproval` | Managed network requests that supply a host and protocol in place of a command. |
+| `fileChange` | `item/fileChange/requestApproval` | Requested grant root and affected file paths from the matching pending file-change item. |
+| `permissions` | `item/permissions/requestApproval` | Requested permission object, including network permission requests. An accepted grant is returned with `scope: "turn"`. |
+
+Metadata also includes the provider, request method, thread, turn, and item identifiers, `approvalScope: "request"`, and structured decision fields. Secret-like fields are omitted and common credential forms in displayed command/context strings are redacted. Codex reason text is displayed to the reviewer but is not copied into metadata. The provider does not save grants or return persistent permission scope. Missing callbacks, malformed requests, declined or timed-out responses, and stale or interrupted turns fail closed. Native tool permission grants and both configuration opt-ins are still required before Codex can make these requests.
+
+Only requests Codex sends to the app-server client can be reviewed. Native actions that Codex permits without a prompt do not reach `requestApproval`, and a disabled native tool group is declined even if Codex unexpectedly asks. Native network access also remains subject to the configured Codex sandbox and permission grant. Ordinary user questions use `requestUserInput`; they are never answered by approval logic, and secret questions remain unanswered. Windline provider tools always go through Agent approval at dispatch.
 
 ## Tests
 
@@ -156,6 +167,6 @@ The combined CLI test runs `plugin codex models`, Agent project/session creation
 
 ## Limitations
 
-Windline tools use Codex app-server's experimental `dynamicTools` support. The built-in exclusions apply only to native Codex tools. Codex can expose additional model-specific tools even with all configurable groups disabled. The read-only sandbox limits file changes, and native operations follow Codex's own permission policy. Only requests Codex sends to the app-server client can prompt through Agent.
+Windline tools use Codex app-server's experimental `dynamicTools` support. The built-in exclusions apply only to native Codex tools. Codex can expose additional model-specific tools even with all configurable groups disabled. The read-only sandbox limits file changes, and native operations follow Codex's own permission policy. The callback mediates only the three app-server approval methods listed above; unprompted Codex operations cannot be intercepted by this adapter.
 
 The current app-server protocol has no per-turn `maxOutputTokens` option. Requests that set it return `invalid_request` rather than silently ignoring the limit.

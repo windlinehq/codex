@@ -58,6 +58,7 @@ async function installPlugin(home: string, name: string, sourceRepo: string, inc
 }
 
 export async function createHarness(options: {
+  log?: (line: string) => void;
   scenario?: Scenario;
   withAgent?: boolean;
   codexPath?: string;
@@ -100,8 +101,8 @@ export async function createHarness(options: {
   await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext, recordEventEnd } from ${JSON.stringify(probeStateUrl)};\nexport default { hooks: { "inference@1:RunStart": { end(end: unknown) { recordEventEnd(end); } }, "inference@1:Compaction": { end(end: unknown) { recordEventEnd(end); } } }, init(context: unknown) { bindProbeContext(context); } };\n`);
   resetEventEnds();
 
-  const { startCore } = await import(coreEntry) as { startCore(options: { home: string; scopeCallTimeoutMs?: number }): Promise<CoreRuntime> };
-  const core = await startCore({ home, scopeCallTimeoutMs: 5000 });
+  const { startCore } = await import(coreEntry) as { startCore(options: { home: string; log?: (line: string) => void; scopeCallTimeoutMs?: number }): Promise<CoreRuntime> };
+  const core = await startCore({ home, log: options.log, scopeCallTimeoutMs: 5000 });
   const permissionUsers = new Map<string, string>();
   function grantPermission(principal: string, permission: string) {
     const token = core.getRootCliToken();

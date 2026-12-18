@@ -2,7 +2,8 @@ import { expect, it } from "bun:test";
 import { createHarness } from "./fixtures/harness.js";
 
 it("fails closed on model discovery and inference without explicit grants", async () => {
-  const harness = await createHarness();
+  const logs: string[] = [];
+  const harness = await createHarness({ log: (line) => logs.push(line) });
   try {
     await expect(harness.call("listModels")).rejects.toThrow("Permission denied: inference.models.read.");
     await expect(harness.call("getCapabilities")).rejects.toThrow("Permission denied: inference.models.read.");
@@ -16,6 +17,9 @@ it("fails closed on model discovery and inference without explicit grants", asyn
       reason: "error",
       error: { code: "permission_denied", retryable: false },
     });
+    expect(logs.filter((line) => line.includes("Inference failed"))).toEqual([
+      expect.stringMatching(/^plugin windline-codex: Inference failed code=permission_denied retryable=false elapsedMs=\d+$/),
+    ]);
     expect((await harness.readLog()).filter((entry) => entry.direction === "meta")).toHaveLength(0);
   } finally {
     await harness.dispose();

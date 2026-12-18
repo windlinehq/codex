@@ -50,6 +50,7 @@ async function runTurn(
   harness: AgentHarness,
   access: ReturnType<typeof provision>,
   model: { provider: string; model: string; fast?: boolean } = { provider: "windline-codex", model: "gpt-5.2" },
+  approvalMode?: "bypass" | "restricted",
 ) {
   const project = await harness.callAgent("createProject", {
     name: "Codex end-to-end fixture",
@@ -58,6 +59,7 @@ async function runTurn(
   });
   const session = await harness.callAgent("createSession", {
     projectId: project.id,
+    approvalMode,
     model,
     delegation: access.delegation,
   });
@@ -103,6 +105,27 @@ describe("windline-agent to windline-codex path", () => {
     const serializedLog = JSON.stringify(log);
     expect(serializedLog).not.toContain(access.delegation);
   });
+
+  for (const mode of ["bypass", "restricted"] as const) {
+    it(`keeps Codex in user review and lets Agent answer in ${mode} mode`, async () => {
+      const harness = await start({
+        scenario: { turns: [{ approval: { params: { command: "pwd", cwd: "/workspace" } } }] },
+        agentConfig: { allowUnmediatedNativeTools: true },
+        codexConfig: { allowNativeTools: true },
+      });
+      const access = provision(harness, { ownerNative: true, agentNative: true });
+      // The interactive responder would make the opposite decision.
+      await harness.setApprovalResponder(access.delegation, mode !== "bypass");
+      const { run } = await runTurn(harness, access, undefined, mode);
+      expect(run.status).toBe("completed");
+      const log = await harness.readLog();
+      const reply = log.find(entry => entry.direction === "server-result" && entry.message.kind === "approval");
+      expect(reply?.message.result).toEqual({ decision: mode === "bypass" ? "accept" : "decline" });
+      expect((await harness.requests("turn/start"))[0]?.params).toMatchObject({
+        approvalPolicy: "untrusted", approvalsReviewer: "user",
+      });
+    });
+  }
 
   it("routes a declined native approval back to Codex as a denial", async () => {
     const harness = await start({
