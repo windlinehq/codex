@@ -345,6 +345,7 @@ export class WindlineCodex {
   private authPromise?: Promise<void>;
   private apiKeyLoginAttempted = false;
   private models?: ModelInfo[];
+  private catalogError?: InferencePluginError;
   private toolFreeCatalog?: Awaited<ReturnType<typeof prepareToolFreeCatalog>>;
   private disabledGroups = disabledToolGroups();
   private modelContextWindow = new Map<string, number>();
@@ -354,17 +355,29 @@ export class WindlineCodex {
   private readonly retiredTurnTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly compacting = new Map<string, CompactState>();
   private readonly retiredCompactTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly locks = new Map<string, Promise<void>>();
+  private locks = new Map<string, Promise<void>>();
   private readonly scratchPaths = new Set<string>();
   private readonly loginWaiters = new Map<string, (completion: LoginCompletion) => void>();
   private readonly loginCompletions = new Map<string, LoginCompletion>();
   private cliLoginInProgress = false;
   private readonly methodNames = new Set(["getCapabilities", "listModels", "run", "compact"]);
 
-  static async open(context: PluginContext): Promise<WindlineCodex> {
+  static async open(context: PluginContext, disableCodexTools?: boolean): Promise<WindlineCodex> {
     const plugin = new WindlineCodex();
-    await plugin.initialize(context);
+    await plugin.initialize(context, disableCodexTools);
     return plugin;
+  }
+
+  // Each app-server reads its catalog at launch. Keep in-flight requests on
+  // their original server while serializing writes to the same session cache.
+  async prepareToolMode(disabled: boolean): Promise<WindlineCodex> {
+    if (disabled === this.settingsValues().disableCodexTools && !this.catalogError) return this;
+    const next = new WindlineCodex();
+    next.locks = this.locks;
+    next.acceptingRuns = this.acceptingRuns;
+    next.handoffTokenCapOverride = this.handoffTokenCapOverride;
+    await next.initialize(this.context!, disabled, true);
+    return next;
   }
 
   private warn(message: string): void {
@@ -384,11 +397,14 @@ export class WindlineCodex {
     return methods;
   }
 
-  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+  settingsValues() {
     return {
       handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? DEFAULT_TOKEN_CAP,
       handoffTokenCapDefault: this.config.handoffTokenCap ?? DEFAULT_TOKEN_CAP,
       enabled: this.acceptingRuns,
+      disableCodexTools: !!this.toolFreeCatalog || !!this.catalogError,
+      disableCodexToolsDefault: this.config.disableCodexTools === true,
+      catalogError: this.catalogError?.message,
     };
   }
 
@@ -412,6 +428,7 @@ export class WindlineCodex {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
     for (const turn of this.activeTurns.values()) {
       if (turn.turnId) void this.rpc?.request("turn/interrupt", { threadId: turn.threadId, turnId: turn.turnId }, { timeoutMs: 1_000 }).catch(() => {});
@@ -534,7 +551,7 @@ export class WindlineCodex {
     return this.fetchModels(true);
   }
 
-  private async initialize(context: PluginContext): Promise<void> {
+  private async initialize(context: PluginContext, override?: boolean, switching = false): Promise<void> {
     this.context = context;
     this.config = context.config as Config;
     this.disabledGroups = disabledToolGroups(this.config.disabledTools);
@@ -547,10 +564,32 @@ export class WindlineCodex {
     await this.ensurePrivateDirectory(scratch);
     const processHome = join(sessionRoot, "process-home");
     await this.ensurePrivateDirectory(processHome);
-    const hasApiKey = Boolean(this.config.apiKey || this.config.apiKeyEnv || this.config.apiKeySecret);
-    if (this.config.disableCodexTools === true) {
-      this.toolFreeCatalog = await prepareToolFreeCatalog(this.config.codexPath || "codex", codexHome, scratch);
+    if (override ?? this.config.disableCodexTools) {
+      try {
+        this.toolFreeCatalog = await prepareToolFreeCatalog(this.config.codexPath || "codex", codexHome, scratch);
+      } catch (error) {
+        // A CLI upgrade must not silently enable native tools or strand a
+        // saved switch. Keep settings reachable, but refuse inference.
+        if (switching || override !== true || !(error instanceof InferencePluginError)) throw error;
+        this.catalogError = error;
+      }
     }
+    if (!switching) await this.writeProfile(codexHome);
+    this.rpc = new CodexAppServer(
+      this.config.codexPath || "codex",
+      codexHome,
+      processHome,
+      resolve(context.dataDir),
+      this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT,
+      this.toolFreeCatalog ? this.toolSettings(false) : {},
+    );
+    this.rpc.onMessage((message) => this.onRpcMessage(message));
+    this.rpc.onServerRequest((message) => this.onServerRequest(message));
+    this.cache = new SessionCache(context.dataDir, this.config.sessionCacheTtlDays ?? 30);
+  }
+
+  private async writeProfile(codexHome: string): Promise<void> {
+    const hasApiKey = this.hasConfiguredApiKey();
     const configHandle = await open(join(codexHome, "config.toml"),
       fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
     try {
@@ -559,7 +598,7 @@ export class WindlineCodex {
       "project_doc_max_bytes = 0",
       "project_doc_fallback_filenames = []",
       "model_auto_compact_token_limit = 2147483647",
-      ...Object.entries(this.toolSettings(this.config.allowNativeTools === true))
+      ...Object.entries(nativeToolSettings(this.disabledGroups, this.config.allowNativeTools === true))
         .map(([key, value]) => `${key} = ${JSON.stringify(value)}`),
       "check_for_update_on_startup = false",
       ...(hasApiKey ? ['cli_auth_credentials_store = "ephemeral"'] : []),
@@ -579,16 +618,6 @@ export class WindlineCodex {
     } finally {
       await configHandle.close();
     }
-    this.rpc = new CodexAppServer(
-      this.config.codexPath || "codex",
-      codexHome,
-      processHome,
-      resolve(context.dataDir),
-      this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT,
-    );
-    this.rpc.onMessage((message) => this.onRpcMessage(message));
-    this.rpc.onServerRequest((message) => this.onServerRequest(message));
-    this.cache = new SessionCache(context.dataDir, this.config.sessionCacheTtlDays ?? 30);
   }
 
   private async ensurePrivateDirectory(path: string): Promise<void> {
@@ -652,6 +681,7 @@ export class WindlineCodex {
   }
 
   private async startServer(): Promise<CodexAppServer> {
+    if (this.catalogError) throw this.catalogError;
     if (this.closed) throw new InferencePluginError("provider_unavailable", "Windline Codex is unloaded.", true);
     if (!this.rpc) throw new InferencePluginError("provider_unavailable", "Windline Codex is not initialized.", true);
     await this.rpc.start();
@@ -713,9 +743,10 @@ export class WindlineCodex {
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     this.requirePermission(call, inferencePermissions.modelsRead);
-    const runBlockedReason = !this.toolFreeCatalog && this.config.allowNativeTools !== true
+    const toolsDisabled = this.settingsValues().disableCodexTools;
+    const runBlockedReason = this.catalogError?.message ?? (!toolsDisabled && this.config.allowNativeTools !== true
       ? "Codex requires windline-codex.allowNativeTools in config.toml."
-      : !this.acceptingRuns ? "New runs are paused. Enable them in Codex settings." : undefined;
+      : !this.acceptingRuns ? "New runs are paused. Enable them in Codex settings." : undefined);
     return {
       ...(runBlockedReason ? { runBlockedReason } : {}),
       provider: PROVIDER,
@@ -724,9 +755,9 @@ export class WindlineCodex {
       supportsTools: true,
       supportsStructuredOutput: true,
       supportsImages: true,
-      canDisableNativeTools: !!this.toolFreeCatalog,
-      nativeToolsDisabled: !!this.toolFreeCatalog,
-      unmediatedNativeTools: this.toolFreeCatalog ? [] : nativeToolCapabilities(this.disabledGroups, this.config.allowNativeTools === true),
+      canDisableNativeTools: toolsDisabled,
+      nativeToolsDisabled: toolsDisabled,
+      unmediatedNativeTools: toolsDisabled ? [] : nativeToolCapabilities(this.disabledGroups, this.config.allowNativeTools === true),
       triggersOwnCompaction: true,
       exposesCompactionBoundary: false,
       supportsNativeCompaction: true,
@@ -846,7 +877,7 @@ export class WindlineCodex {
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools) {
-        if (this.toolFreeCatalog || this.config.allowNativeTools !== true) throw new InferencePluginError("permission_denied", "Native Codex tools are disabled by provider configuration.");
+        if (this.settingsValues().disableCodexTools || this.config.allowNativeTools !== true) throw new InferencePluginError("permission_denied", "Native Codex tools are disabled by provider configuration.");
         this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
       }
       if (!this.acceptingRuns) throw new InferencePluginError("provider_unavailable", "New Codex inference runs are disabled in provider settings.");

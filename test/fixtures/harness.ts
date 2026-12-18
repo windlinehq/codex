@@ -15,6 +15,7 @@ type CoreRuntime = {
   providers(ref: string): string[];
   plugins: Array<{ manifest: { name: string }; dataDir: string }>;
   getRootCliToken(): string;
+  tokens: { signDelegation(input: { token: string; plugin: string; permissions: string[] }): { delegation: string } };
   permissions: {
     createUser(id: string, options?: { actor?: { token: string } }): { id: string };
     attachPrincipal(principal: string, userId: string, actor?: { token: string }): void;
@@ -95,7 +96,7 @@ export async function createHarness(options: {
   await writeFile(join(probeDir, "windline.json"), JSON.stringify({
     name: "test-probe",
     entry: "probe.ts",
-    want: ["inference@1", ...(options.withAgent ? ["agent@1"] : [])],
+    want: ["inference@1", "settings@1", ...(options.withAgent ? ["agent@1"] : [])],
     hooks: ["inference@1:RunStart", "inference@1:Compaction"],
   }));
   await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext, recordEventEnd } from ${JSON.stringify(probeStateUrl)};\nexport default { hooks: { "inference@1:RunStart": { end(end: unknown) { recordEventEnd(end); } }, "inference@1:Compaction": { end(end: unknown) { recordEventEnd(end); } } }, init(context: unknown) { bindProbeContext(context); } };\n`);
@@ -141,6 +142,8 @@ export async function createHarness(options: {
     enableTestPermissions() {
       for (const permission of [
         "inference.models.read",
+        "settings.providers.windline-codex.read",
+        "settings.providers.windline-codex.write",
         "inference.run",
         "inference.providers.windline-codex.run",
         "agent.sessions.create",

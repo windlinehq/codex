@@ -45,9 +45,9 @@ TOML
 
 ### Windline tools only
 
-Set `disableCodexTools = true` in `[windline-codex]` and reload the plugin. It takes precedence over `allowNativeTools`. Agent can run without the native permission or opt-in. Direct requests that still ask for native tools are rejected. Agent controls which Windline tools it supplies. To expose only `tool_search` and `tool_call`, enable Agent discovery and defer all eligible tools.
+Turn on **Disable Codex Tools** to give new requests only Windline tools. The switch takes precedence over `allowNativeTools`. Clearing it restores the `disableCodexTools` value in `[windline-codex]`, which defaults to false. Agent can run without the native permission or opt-in. Direct requests that still ask for native tools are rejected. Agent controls which Windline tools it supplies. To expose only `tool_search` and `tool_call`, enable Agent discovery and defer all eligible tools.
 
-This option uses the bundled model catalog from **codex-cli 0.178.0**. The adapter writes a private copy with direct tool calls enabled and removes model-specific built-ins, including `apply_patch`. Only bundled models are available. The plugin refuses to start in this mode on other versions or if catalog preparation fails. Verify the new build with the local Responses test before extending support. This controls tool exposure and does not replace the sandbox.
+This option uses the bundled model catalog from **codex-cli 0.178.0**. The adapter writes a private copy with direct tool calls enabled and removes model-specific built-ins, including `apply_patch`. Only bundled models are available. If the catalog cannot be prepared, the settings panel rejects the change. If a CLI upgrade makes a saved override unusable, inference stays blocked until you restore a supported CLI or turn the switch off. Verify the new build with the local Responses test before extending support. This controls tool exposure and does not replace the sandbox.
 
 ### Built-in tool configuration
 
@@ -65,13 +65,19 @@ On authorized native runs, omitting `disabledTools` or setting it to `[]` makes 
 
 Naming any member of a group disables the whole group. For example, `"exec_command"` also disables `write_stdin`. Codex's Code Mode `exec` and `wait` are separate from shell commands and subagent waiting. The adapter rejects unsupported names, including `exec`, `wait`, `send_message_to_user_async` and `apply_patch`.
 
-The adapter applies the same settings to the private Codex profile and to new and resumed threads. Changing the effective tool set starts a fresh thread. Models can expose different subsets. Calls without native opt-in and compaction requests disable all configurable groups. The plugin keeps host hooks, bundled skills and memories isolated regardless of tool settings.
+The adapter applies the tool policy at app-server startup and to new and resumed threads. Changing the live switch routes new requests to a fresh server. Changing the effective tool set starts a fresh thread. Models can expose different subsets. Calls without native opt-in and compaction requests disable all configurable groups. The plugin keeps host hooks, bundled skills and memories isolated regardless of tool settings.
 
 ## Runtime settings
 
 The model catalog includes hidden entries so saved sessions can still resolve them. Windline pickers use the provider’s visibility metadata and prioritize its default model. The Fast toggle uses the service tier advertised by each model, including `priority` on current Codex versions. Switching Fast off explicitly requests the standard tier.
 
-The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active turns, model discovery, and compaction continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-codex/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-codex.read` and `settings.providers.windline-codex.write`, delegated to this provider.
+The provider exposes three controls under **Runtime** in `settings@1`.
+
+- **Disable Codex Tools** applies to new requests. Active requests keep their current tools.
+- **Accept new inference runs** pauses or resumes new runs immediately. Model discovery stays available.
+- **Handoff history token cap** applies after saving. Clearing restores the startup value or the 16,000-token default.
+
+Overrides persist across restarts in `data/windline-codex/settings.json` with file mode `0600` and directory mode `0700`. The provider leaves `config.toml` unchanged. Settings clients need delegated `settings.providers.windline-codex.read` and `settings.providers.windline-codex.write` permissions.
 
 When enabled, user questions go through `AgentInteraction`. Direct inference callers can supply `requestUserInput` for non-secret questions and `requestApproval` for permission requests. Secret questions remain unanswered.
 

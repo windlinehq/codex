@@ -37,6 +37,7 @@ export class CodexAppServer {
     private readonly processHome: string,
     private readonly cwd: string,
     private readonly interactionTimeoutMs = 60_000,
+    private readonly overrides: Record<string, string | boolean> = {},
   ) {}
 
   onMessage(listener: (message: RpcMessage) => void): () => void {
@@ -72,7 +73,9 @@ export class CodexAppServer {
     allowedEnv.CODEX_HOME = this.codexHome;
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(this.codexPath, ["app-server", "--listen", "stdio://"], {
+      const config = Object.entries(this.overrides).flatMap(([key, value]) =>
+        key.startsWith("features.") && value === false ? ["--disable", key.slice("features.".length)] : ["-c", `${key}=${JSON.stringify(value)}`]);
+      child = spawn(this.codexPath, ["app-server", "--listen", "stdio://", ...config], {
         cwd: this.cwd,
         env: allowedEnv,
         stdio: ["pipe", "pipe", "pipe"],

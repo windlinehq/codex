@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InferenceScopeProvider, PluginContext, SettingInput, SettingsItem, SettingsScopeProvider } from "@windline/sdk";
@@ -34,9 +34,13 @@ function callableInference(scope: InferenceScopeProvider): InferenceScopeProvide
 it("persists committed settings on restart and gates only new inference runs", async () => {
   const root = await mkdtemp(join(tmpdir(), "windline-codex-settings-"));
   roots.push(root);
+  const codexPath = join(root, "fixture-cli");
+  await writeFile(codexPath, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; else echo '{"models":[{"slug":"fixture"}]}'; fi
+`, { mode: 0o700 });
   const context = {
     name: "windline-codex",
-    config: { handoffTokenCap: 24_000 },
+    config: { handoffTokenCap: 24_000, codexPath },
     dataDir: join(root, "plugin-data"),
     permissions: { check: () => ({ allowed: true }) },
     tokens: { verifyDelegation: () => ({ userId: "settings-test-user", permissions: ["settings.providers.*"] }) },
@@ -52,10 +56,21 @@ it("persists committed settings on restart and gates only new inference runs", a
   expect(opened.ok).toBe(true);
   if (!opened.ok) return;
 
+  const inputId = "disableCodexTools";
+  expect(findInput(opened.snapshot.items, inputId)).toMatchObject({ mode: "live", type: "boolean", value: false });
+  const changed = await settings.change(call, {
+    sessionId: opened.snapshot.sessionId, delegation: "settings-proof", revision: opened.snapshot.revision,
+    inputId, mode: "live", op: "set", value: true,
+  });
+  expect(changed.ok).toBe(true);
+  if (!changed.ok) return;
+  expect(changed.snapshot.dirty).toEqual([]);
+  expect(await inference.getCapabilities(call)).toMatchObject({ nativeToolsDisabled: true, unmediatedNativeTools: [] });
+
   const staged = await settings.change(call, {
     sessionId: opened.snapshot.sessionId,
     delegation: "settings-proof",
-    revision: opened.snapshot.revision,
+    revision: changed.snapshot.revision,
     inputId: "handoffTokenCap",
     mode: "configured",
     op: "set",
@@ -81,6 +96,7 @@ it("persists committed settings on restart and gates only new inference runs", a
   const afterRestart = await settings.open(call, { delegation: "settings-proof" });
   expect(afterRestart.ok).toBe(true);
   if (!afterRestart.ok) return;
+  expect(findInput(afterRestart.snapshot.items, inputId)?.value).toBe(true);
   expect(findInput(afterRestart.snapshot.items, "handoffTokenCap")?.value).toBe(12_288);
 
   const cleared = await settings.change(call, {
@@ -136,4 +152,31 @@ it("persists committed settings on restart and gates only new inference runs", a
   expect(enabledReset.ok).toBe(true);
   if (!enabledReset.ok) return;
   expect(findInput(enabledReset.snapshot.items, "enabled")?.value).toBe(true);
+  await writeFile(codexPath, "#!/bin/sh\necho codex-cli 0.0.0\n");
+  await plugin.unload();
+  await plugin.init(context);
+  const blocked = await inference.getCapabilities(call);
+  expect(blocked.runBlockedReason).toContain("has not been verified");
+  expect(blocked.nativeToolsDisabled).toBe(true);
+  const recovery = await settings.open(call, { delegation: "settings-proof" });
+  expect(recovery.ok).toBe(true);
+  if (!recovery.ok) return;
+  const restoredTools = await settings.change(call, {
+    sessionId: recovery.snapshot.sessionId, delegation: "settings-proof", revision: recovery.snapshot.revision,
+    inputId, mode: "live", op: "clear",
+  });
+  expect(restoredTools.ok).toBe(true);
+  if (!restoredTools.ok) return;
+  expect(findInput(restoredTools.snapshot.items, inputId)?.value).toBe(false);
+  const normal = await inference.getCapabilities(call);
+  expect(normal.nativeToolsDisabled).toBe(false);
+  const invalid = await settings.change(call, {
+    sessionId: restoredTools.snapshot.sessionId, delegation: "settings-proof", revision: restoredTools.snapshot.revision,
+    inputId, mode: "live", op: "set", value: true,
+  });
+  expect(invalid).toMatchObject({ ok: false, code: "INVALID" });
+  expect((await inference.getCapabilities(call)).nativeToolsDisabled).toBe(false);
+  await plugin.unload();
+  await plugin.init(context);
+  expect((await inference.getCapabilities(call)).nativeToolsDisabled).toBe(false);
 });

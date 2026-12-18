@@ -4,6 +4,8 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { expect, it } from "bun:test";
+import { settingsPermissions, type SettingsResult } from "@windline/sdk";
+import { callScope } from "./fixtures/probe-state.js";
 import { createHarness, entry, handoff, type TestHarness } from "./fixtures/harness.js";
 
 const cliPath = process.env.WINDLINE_CODEX_CLI ?? process.env.PATH?.split(delimiter)
@@ -509,6 +511,51 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(empty.reason).toBe("stop");
     expect(requests.at(-1)?.body.tools ?? []).toEqual([]);
     expect(additionalToolNames(requests.at(-1)?.body.input)).toEqual([]);
+
+    const { core } = harness;
+    const plugin = "windline-codex";
+    const permissions = [settingsPermissions.read(plugin), settingsPermissions.write(plugin)];
+    for (const permission of permissions) core.permissions.grantUserPermission("root", permission);
+    const { delegation } = core.tokens.signDelegation({ token: core.getRootCliToken(), plugin, permissions });
+    const opened = await callScope("settings@1", plugin, "open", { delegation }) as SettingsResult;
+    if (!opened.ok) throw new Error(opened.code);
+    let snapshot = opened.snapshot;
+    async function toggle(disabled: boolean) {
+      const response = await callScope("settings@1", plugin, "change", {
+        delegation, sessionId: snapshot.sessionId, revision: snapshot.revision,
+        inputId: "disableCodexTools", mode: "live", op: "set", value: disabled,
+      }) as SettingsResult;
+      if (!response.ok) throw new Error(response.code);
+      snapshot = response.snapshot;
+    }
+
+    // Change the setting in the middle of a tool call. The next request of
+    // this same turn must still use the original catalog.
+    bridgeProbe = true;
+    const beforeToggle = requests.length;
+    const active = await harness.call("run", {
+      model: modelId, runId: "toggle",
+      handoff: handoff("toggle", [defaultInput], "live-default-user", { tools: helpers }),
+    }, { tools: {
+      list: () => helpers,
+      async call() {
+        await toggle(false);
+        return { content: [{ type: "text", text: "done" }] };
+      },
+    } });
+    expect(active.reason).toBe("stop");
+    expect(requests.length - beforeToggle).toBe(2);
+    expect(objectNames(requests.at(-1)?.body.tools).sort()).toEqual(["tool_call", "tool_search"]);
+    expect((await harness.call("getCapabilities")).nativeToolsDisabled).toBe(false);
+    for (const disabled of [false, true]) {
+      if (disabled) await toggle(true);
+      const result = await harness.call("run", {
+        model: modelId, runId: "after-switch-" + disabled, allowNativeTools: !disabled,
+        handoff: handoff("after-switch-" + disabled, [defaultInput], "live-default-user"),
+      });
+      expect(result.reason).toBe("stop");
+      expect(objectNames(requests.at(-1)?.body.tools).includes("apply_patch")).toBe(!disabled);
+    }
   } finally {
     await harness?.dispose();
     await close(server);
