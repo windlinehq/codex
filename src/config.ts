@@ -197,4 +197,3 @@ const SERVER_CONFIG_FIELDS = [
 export function needsNewCodexServer(previous: CodexConfig, next: CodexConfig): boolean {
   return SERVER_CONFIG_FIELDS.some((field) => JSON.stringify(previous[field] ?? null) !== JSON.stringify(next[field] ?? null));
 }
-
