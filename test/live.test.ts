@@ -20,6 +20,10 @@ type RecordedRequest = {
 
 type ProtocolRecord = { direction: string; message: Record<string, unknown> };
 
+function developerMessages(body: RecordedRequest["body"]): string {
+  return JSON.stringify(Array.isArray(body.input) ? body.input.filter(item => item.role === "developer") : []);
+}
+
 function namedObjects(value: unknown, name: string, found: Record<string, unknown>[] = []): Record<string, unknown>[] {
   if (Array.isArray(value)) {
     for (const item of value) namedObjects(item, name, found);
@@ -176,7 +180,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
   let harness: TestHarness | undefined;
   await writeFile(tracePath, "");
 
-  let bridgeProbe = false;
+  let bridgeProbe: string | undefined;
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
@@ -202,7 +206,8 @@ liveTest("drives the plugin through the installed app-server and local Responses
             type: "function_call",
             id: "fc_windline_offline",
             call_id: "call_windline_offline",
-            name: bridgeProbe ? "tool_search" : "windline_offline_lookup",
+            namespace: "windline",
+            name: bridgeProbe ?? "windline_offline_lookup",
             arguments: JSON.stringify({ query: "windline" }),
           }
         : {
@@ -214,7 +219,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
               text: requestIndex === 1 ? "OFFLINE_OK" : requestIndex === 2 ? "OFFLINE_RESUME_OK" : "OFFLINE_DEFAULT_MODEL_OK",
             }],
           };
-      bridgeProbe = false;
+      bridgeProbe = undefined;
       const events = [
         { type: "response.created", response: { id: responseId } },
         { type: "response.output_item.done", item: output },
@@ -322,6 +327,17 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(requests.every((item) => item.path === "/v1/responses")).toBe(true);
     expect(requests.slice(0, 3).every((item) => item.body.model === modelId)).toBe(true);
     expect(requests[3]?.body.model).toBe(defaultModelId);
+    for (const { body } of requests.slice(0, 3)) {
+      const instructions = developerMessages(body);
+      expect(instructions).toContain("The Codex sandbox applies only to native Codex tools");
+      expect(instructions).toContain("read-only");
+      expect(instructions).not.toContain("windline.tool_search");
+      expect(body.tools).toContainEqual(expect.objectContaining({
+        type: "namespace", name: "windline",
+        tools: [expect.objectContaining({ name: specification.name })],
+      }));
+    }
+    expect(developerMessages(requests[3].body)).not.toContain("Windline tools");
     expect(requests.every((item) => item.headers.authorization === undefined)).toBe(true);
     const serializedRequests = JSON.stringify(requests.map((item) => item.body));
     expect(serializedRequests).not.toContain("skills_instructions");
@@ -343,10 +359,8 @@ liveTest("drives the plugin through the installed app-server and local Responses
 
     const startParams = clientMessages.find((message) => message.method === "thread/start")?.params as Record<string, unknown>;
     expect(startParams.dynamicTools).toEqual([{
-      type: "function",
-      name: "windline_offline_lookup",
-      description: "Look up a fixture record",
-      inputSchema: specification.inputSchema,
+      type: "namespace", name: "windline", description: expect.any(String),
+      tools: [{ type: "function", ...specification }],
     }]);
 
     const exposedTools = namedObjects(requests[0]?.body, specification.name)
@@ -479,16 +493,16 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(restrictedCapabilities.runBlockedReason).toBeUndefined();
     const bundled = await harness.call("listModels");
     expect(bundled.length).toBeGreaterThan(0);
-    const helpers = ["tool_search", "tool_call"].map(name => ({ ...specification, name }));
+    const windlineTools = ["read", "shell", "tool_search", "tool_call"].map(name => ({ ...specification, name }));
     const calls: string[] = [];
     for (const { id } of bundled) {
       const before = requests.length;
-      bridgeProbe = id === modelId;
+      bridgeProbe = "read";
       const result = await harness.call("run", {
-        model: id, runId: "helpers-" + id,
-        handoff: handoff("helpers-" + id, [defaultInput], "live-default-user", { tools: helpers }),
+        model: id, runId: "windlineTools-" + id,
+        handoff: handoff("windlineTools-" + id, [defaultInput], "live-default-user", { tools: windlineTools }),
       }, { tools: {
-        list: () => helpers,
+        list: () => windlineTools,
         async call(_callId: string, name: string) {
           calls.push(name);
           return { content: [{ type: "text", text: "fixture result" }] };
@@ -497,13 +511,17 @@ liveTest("drives the plugin through the installed app-server and local Responses
       expect(result.reason).toBe("stop");
       expect(requests.length).toBeGreaterThan(before);
       for (const { body } of requests.slice(before)) {
+        const instructions = developerMessages(body);
+        expect(instructions).not.toContain("<permissions instructions>");
+        expect(instructions).toContain("All available tools are Windline tools");
+        expect(instructions).toContain("windline.tool_search and windline.tool_call only for deferred tools");
         const extra = Array.isArray(body.input) ? body.input.filter(item => item.type === "additional_tools") : [];
         const visible = [...(Array.isArray(body.tools) ? body.tools : []), ...extra.flatMap(item => item.tools)];
-        const functions = visible.flatMap(tool => tool.type === "namespace" ? tool.tools : [tool]);
-        expect(functions.map(tool => [tool.type, tool.name]).sort()).toEqual([["function", "tool_call"], ["function", "tool_search"]]);
+        expect(visible.map(tool => [tool.type, tool.name])).toEqual([["namespace", "windline"]]);
+        expect(visible[0].tools.map((tool: { name: string }) => tool.name).sort()).toEqual(["read", "shell", "tool_call", "tool_search"]);
       }
     }
-    expect(calls).toEqual(["tool_search"]);
+    expect(calls).toEqual(bundled.map(() => "read"));
     harness.enableNativeToolsPermission();
     const invalid = await harness.call("run", {
       allowNativeTools: true, model: modelId, runId: "cannot-override",
@@ -515,6 +533,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
       handoff: handoff("no-tools", [defaultInput], "live-default-user"),
     });
     expect(empty.reason).toBe("stop");
+    expect(developerMessages(requests.at(-1)!.body)).not.toContain("Windline tools");
     expect(requests.at(-1)?.body.tools ?? []).toEqual([]);
     expect(additionalToolNames(requests.at(-1)?.body.input)).toEqual([]);
 
@@ -537,13 +556,13 @@ liveTest("drives the plugin through the installed app-server and local Responses
 
     // Change the setting in the middle of a tool call. The next request of
     // this same turn must still use the original catalog.
-    bridgeProbe = true;
+    bridgeProbe = "tool_search";
     const beforeToggle = requests.length;
     const active = await harness.call("run", {
       model: modelId, runId: "toggle",
-      handoff: handoff("toggle", [defaultInput], "live-default-user", { tools: helpers }),
+      handoff: handoff("toggle", [defaultInput], "live-default-user", { tools: windlineTools }),
     }, { tools: {
-      list: () => helpers,
+      list: () => windlineTools,
       async call() {
         await toggle(false);
         return { content: [{ type: "text", text: "done" }] };
@@ -551,7 +570,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
     } });
     expect(active.reason).toBe("stop");
     expect(requests.length - beforeToggle).toBe(2);
-    expect(objectNames(requests.at(-1)?.body.tools).sort()).toEqual(["tool_call", "tool_search"]);
+    expect(objectNames(requests.at(-1)?.body.tools).sort()).toEqual(["read", "shell", "tool_call", "tool_search", "windline"]);
     expect((await harness.call("getCapabilities")).nativeToolsDisabled).toBe(false);
     // Verify the tools actually sent to the local Responses fixture, including
     // groups that share one switch, after a settings-driven server change.

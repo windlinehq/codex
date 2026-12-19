@@ -43,11 +43,17 @@ disabledTools = ["subagents", "web_search", "clock/sleep"]
 TOML
 ```
 
+### Windline tool names
+
+The adapter groups all Windline tools under the `windline` namespace. Call listed tools such as `windline.read` and `windline.shell` directly. Use `windline.tool_search` and `windline.tool_call` for deferred tools. Search omits tools already listed in the namespace. Agent still uses the original provider and tool names for permissions and approvals.
+
 ### Windline tools only
 
-Turn on **Disable Codex Tools** to give new requests only Windline tools. The switch takes precedence over `allowNativeTools`. Clearing it restores the `disableCodexTools` value in `[windline-codex]`, which defaults to false. Agent can run without the native permission or opt-in. Direct requests that still ask for native tools are rejected. Agent controls which Windline tools it supplies. To expose only `tool_search` and `tool_call`, enable Agent discovery and defer all eligible tools.
+Turn on **Disable Codex Tools** to give new requests only Windline tools. The switch takes precedence over `allowNativeTools`. Clearing it restores the `disableCodexTools` value in `[windline-codex]`, which defaults to false. Agent can run without the native permission or opt-in. Direct requests that still ask for native tools are rejected. Agent controls which Windline tools it supplies. To expose only `windline.tool_search` and `windline.tool_call`, enable Agent discovery and defer all eligible tools.
 
 This option uses the bundled model catalog from **codex-cli 0.178.0**. The adapter writes a private copy with direct tool calls enabled and removes model-specific built-ins, including `apply_patch`. Only bundled models are available. If the catalog cannot be prepared, the settings panel rejects the change. If a CLI upgrade makes a saved override unusable, inference stays blocked until you restore a supported CLI or turn the switch off. Verify the new build with the local Responses test before extending support. This controls tool exposure and does not replace the sandbox.
+
+When Windline supplies tools, the adapter explains their separate permissions and approval checks before the first turn. With **Disable Codex Tools** on, it omits the native sandbox notice from the model prompt. Otherwise, it keeps the notice and explains that it applies only to native Codex tools. Neither change grants additional access.
 
 ### Built-in tool configuration
 

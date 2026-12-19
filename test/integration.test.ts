@@ -245,10 +245,8 @@ describe("windline-codex app-server integration", () => {
     const threadStart = requests.find((message) => message.method === "thread/start");
     expect(threadStart?.params).toMatchObject({
       dynamicTools: [{
-        type: "function",
-        name: "lookup",
-        description: "Look up a fixture record",
-        inputSchema: specification.inputSchema,
+        type: "namespace", name: "windline",
+        tools: [{ type: "function", ...specification }],
       }],
       approvalPolicy: "untrusted",
       approvalsReviewer: "user",
@@ -1035,8 +1033,12 @@ describe("windline-codex app-server integration", () => {
     expect(toolResult?.message.result).toMatchObject({ success: false });
   });
 
-  it("does not invoke dynamic tools that were not advertised", async () => {
-    const harness = await start({ scenario: { turns: [{ toolCall: { callId: "unadvertised-call", name: "secret" } }] } });
+  it.each([
+    { namespace: "windline", name: "secret" },
+    { namespace: "functions", name: "lookup" },
+    { namespace: null, name: "lookup" },
+  ])("rejects unadvertised dynamic tool %j", async (toolCall) => {
+    const harness = await start({ scenario: { turns: [{ toolCall }] } });
     const specification = {
       name: "lookup",
       description: "Look up a fixture record",

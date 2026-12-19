@@ -36,6 +36,7 @@ import type { RuntimeSettings } from "./settings-store.js";
 import { groups, disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToolSettings } from "./native.js";
 
 const PROVIDER = "windline-codex";
+const TOOL_NAMESPACE = "windline";
 const DEFAULT_INTERACTION_TIMEOUT = 60_000;
 const DEFAULT_TOKEN_CAP = 16_000;
 const TURN_TIMEOUT = 10 * 60_000;
@@ -974,9 +975,8 @@ export class WindlineCodex {
       if (!model) throw new InferencePluginError("model_not_found", `Codex model not found: ${req.model}.`);
       const requestedEffort = effortFor(model, req.effort);
       const tools = canonToolSpecs(req.handoff?.tools ?? opts.tools?.list() ?? []);
-      const toolHash = hash(stable(tools));
       const promptHash = req.handoff?.systemPromptHash ?? hash(req.systemPrompt ?? "");
-      const compatibility = this.compatibility(promptHash, toolHash, req.allowNativeTools === true);
+      const compatibility = this.compatibility(promptHash, tools, req.allowNativeTools === true);
       if (!sessionId) return this.runOneShot(rpc, runId, req, opts, tools, model, requestedEffort, input);
       return this.withSessionLock(sessionId, async () => {
         throwIfAborted(opts.signal);
@@ -1002,7 +1002,7 @@ export class WindlineCodex {
               approvalPolicy: "untrusted",
               approvalsReviewer: "user",
               sandbox: this.sandboxFor(req.allowNativeTools === true),
-              config: this.codexConfigOverrides(req.allowNativeTools === true),
+              config: this.codexConfigOverrides(req.allowNativeTools === true, tools),
             }, { signal: opts.signal });
             threadId = this.threadIdFrom(response, record.threadId);
             imported = missedHistory(record, handoff);
@@ -1169,10 +1169,15 @@ export class WindlineCodex {
       approvalsReviewer: "user",
       sandbox: this.sandboxFor(allowNative),
       ...(req.systemPrompt ? { baseInstructions: req.systemPrompt } : {}),
-      config: this.codexConfigOverrides(allowNative),
+      config: this.codexConfigOverrides(allowNative, tools),
     };
     if (tools.length) {
-      params.dynamicTools = tools.map((tool) => ({ type: "function", name: tool.name, description: tool.description, inputSchema: tool.inputSchema }));
+      params.dynamicTools = [{
+        type: "namespace",
+        name: TOOL_NAMESPACE,
+        description: "Windline tools. Call listed tools directly in this namespace.",
+        tools: tools.map(tool => ({ type: "function", ...tool })),
+      }];
     }
     return params;
   }
@@ -1199,12 +1204,32 @@ export class WindlineCodex {
     };
   }
 
-  private codexConfigOverrides(allowNative: boolean): Record<string, unknown> {
+  private windlineToolConfig(tools: InferenceToolSpec[]) {
+    if (!tools.length) return {};
+    const names = new Set(tools.map(tool => tool.name));
+    const instructions = [
+      this.toolFreeCatalog
+        ? "All available tools are Windline tools."
+        : "The Codex sandbox applies only to native Codex tools.",
+      `Call tools in the ${TOOL_NAMESPACE} namespace directly. Windline tools have their own permissions and approval checks. Check available Windline tools before reporting that file edits, commands, or network access are unavailable.`,
+    ];
+    if (names.has("tool_search") && names.has("tool_call")) {
+      instructions.push(`Use ${TOOL_NAMESPACE}.tool_search and ${TOOL_NAMESPACE}.tool_call only for deferred tools. Search results omit directly listed tools.`);
+    }
+    return {
+      // Without the restricted catalog, models can still expose built-ins such as apply_patch.
+      ...(this.toolFreeCatalog ? { include_permissions_instructions: false } : {}),
+      developer_instructions: instructions.join(" "),
+    };
+  }
+
+  private codexConfigOverrides(allowNative: boolean, tools: InferenceToolSpec[]): Record<string, unknown> {
     return {
       "project_doc_max_bytes": 0,
       "project_doc_fallback_filenames": [],
       "model_auto_compact_token_limit": 2147483647,
       ...this.toolSettings(allowNative),
+      ...this.windlineToolConfig(tools),
       "skills.include_instructions": false,
       "skills.bundled.enabled": false,
       "memories.generate_memories": false,
@@ -1820,7 +1845,9 @@ export class WindlineCodex {
     if (!state || !state.opts.tools || !callId || !turnId || state.turnId !== turnId || state.terminal || state.settled || state.opts.signal?.aborted) {
       return { errorMessage: "Windline tool bridge is unavailable for this Codex turn.", success: false };
     }
-    if (!state.allowedTools.has(name)) return { errorMessage: "Codex requested a tool that Windline did not advertise.", success: false };
+    if (params.namespace !== TOOL_NAMESPACE || !state.allowedTools.has(name)) {
+      return { errorMessage: "Codex requested a tool that Windline did not advertise.", success: false };
+    }
     if (state.toolCalls.has(callId)) return { errorMessage: "Codex reused a tool call id.", success: false };
     state.toolCalls.add(callId);
     let input: unknown = params.arguments ?? {};
@@ -1864,12 +1891,12 @@ export class WindlineCodex {
         throwIfAborted(opts.signal);
         const record = await abortable(this.cache!.get(sessionId), opts.signal);
         if (!record || !record.seen.length) return { status: "unavailable" };
-        const toolHash = hash(stable(canonToolSpecs(req.handoff.tools)));
+        const tools = canonToolSpecs(req.handoff.tools);
         const promptHash = req.handoff.systemPromptHash ?? hash("");
         const compatible = [false, true].some((allowNativeTools) => canResume(
           record,
           req.handoff,
-          this.compatibility(promptHash, toolHash, allowNativeTools),
+          this.compatibility(promptHash, tools, allowNativeTools),
         ));
         if (!compatible || missedHistory(record, req.handoff).length > 0) return { status: "unavailable" };
         const boundary = [...req.handoff.entries].reverse().find((entry) =>
@@ -1886,7 +1913,7 @@ export class WindlineCodex {
             approvalPolicy: "untrusted",
             approvalsReviewer: "user",
             sandbox: "read-only",
-            config: this.codexConfigOverrides(false),
+            config: this.codexConfigOverrides(false, tools),
           }, { signal: opts.signal });
         } catch {
           if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
@@ -1994,14 +2021,15 @@ export class WindlineCodex {
     await this.context!.emit("inference@1", "Compaction", data);
   }
 
-  private compatibility(promptHash: string, toolHash: string, nativeTools: boolean): string {
+  private compatibility(promptHash: string, tools: InferenceToolSpec[], nativeTools: boolean): string {
     return hash(stable({
       provider: PROVIDER,
       modelProvider: this.config.modelProvider ?? "default",
       binary: this.config.codexPath ?? "codex",
       auth: this.authFingerprint,
       promptHash,
-      toolHash,
+      toolHash: hash(stable(tools)),
+      ...this.windlineToolConfig(tools),
       nativeTools,
       sandbox: this.sandboxFor(nativeTools),
       approvalPolicy: "untrusted",

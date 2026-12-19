@@ -29,6 +29,7 @@ describe("one-shot Codex runs", () => {
     const result = await harness.call("run", {
       runId: "one-shot-run",
       model: "gpt-5.2",
+      systemPrompt: "Use the fixture.",
       messages: [{ id: "message-1", role: "user", parts: [{ type: "text", text: "Look up windline." }] }],
     }, {
       tools: {
@@ -45,7 +46,14 @@ describe("one-shot Codex runs", () => {
     const start = (await harness.requests("thread/start"))[0];
     expect(start?.params).toMatchObject({
       ephemeral: true,
-      dynamicTools: [{ type: "function", name: "lookup", description: specification.description }],
+      baseInstructions: "Use the fixture.",
+      sandbox: "read-only",
+      config: { developer_instructions: expect.stringContaining("Windline tools have their own permissions") },
+      dynamicTools: [{
+        type: "namespace", name: "windline",
+        tools: [{ type: "function", name: "lookup", description: specification.description }],
+      }],
     });
+    expect(start?.params).not.toHaveProperty("config.include_permissions_instructions");
   });
 });

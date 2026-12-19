@@ -157,7 +157,7 @@ async function emitTurn(threadId, turnId, turnScenario) {
       threadId,
       turnId: toolCall.turnId ?? turnId,
       callId: toolCall.callId ?? `tool-call-${turnId}`,
-      namespace: null,
+      namespace: "namespace" in toolCall ? toolCall.namespace : "windline",
       tool: toolCall.name,
       arguments: toolCall.input ?? {},
       ...(toolCall.supportedResultFormat ? { supportedResultFormat: toolCall.supportedResultFormat } : {}),
