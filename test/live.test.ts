@@ -547,6 +547,19 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(requests.length - beforeToggle).toBe(2);
     expect(objectNames(requests.at(-1)?.body.tools).sort()).toEqual(["tool_call", "tool_search"]);
     expect((await harness.call("getCapabilities")).nativeToolsDisabled).toBe(false);
+    // Verify the tools actually sent to the local Responses fixture, including
+    // groups that share one switch, after a settings-driven server change.
+    const session = { delegation, sessionId: snapshot.sessionId };
+    for (const inputId of ["native.shell", "native.subagents", "native.view_image"]) {
+      const changed = await callScope("settings@1", plugin, "change", {
+        ...session, revision: snapshot.revision, inputId, mode: "configured", op: "set", value: false,
+      }) as SettingsResult;
+      if (!changed.ok) throw new Error(changed.code);
+      snapshot = changed.snapshot;
+    }
+    const saved = await callScope("settings@1", plugin, "save", { ...session, revision: snapshot.revision }) as SettingsResult;
+    if (!saved.ok) throw new Error(saved.code);
+    snapshot = saved.snapshot;
     for (const disabled of [false, true]) {
       if (disabled) await toggle(true);
       const result = await harness.call("run", {
@@ -554,7 +567,12 @@ liveTest("drives the plugin through the installed app-server and local Responses
         handoff: handoff("after-switch-" + disabled, [defaultInput], "live-default-user"),
       });
       expect(result.reason).toBe("stop");
-      expect(objectNames(requests.at(-1)?.body.tools).includes("apply_patch")).toBe(!disabled);
+      const names = objectNames(requests.at(-1)?.body.tools);
+      expect(names.includes("apply_patch")).toBe(!disabled);
+      expect(names.includes("update_plan")).toBe(!disabled);
+      for (const name of ["exec_command", "write_stdin", "spawn_agent", "view_image"]) {
+        expect(names).not.toContain(name);
+      }
     }
   } finally {
     await harness?.dispose();
