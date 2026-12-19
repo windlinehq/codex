@@ -2,6 +2,7 @@ import type { ModelInfo } from "@windline/sdk";
 import type { WindlineCodex } from "./codex.js";
 
 const usage = `Usage
+  windline plugin codex migrate-secrets
   windline plugin codex login [--device-code]
   windline plugin codex logout [--json]
   windline plugin codex status [--json]

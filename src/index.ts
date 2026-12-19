@@ -197,6 +197,6 @@ export default {
       console.error("windline-codex has not finished initializing.");
       return 1;
     }
-    return withCodex(runtime => runCodexCli(runtime, args));
+    return withCodex(runtime => runtime.login.cli(args, () => runCodexCli(runtime, args)));
   },
 };

@@ -1,3 +1,4 @@
+import { NativeLogin } from "./native-login.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, open } from "node:fs/promises";
@@ -333,6 +334,7 @@ function runEndSummary(result: InferenceRunResult): InferenceRunEndSummary {
 
 export class WindlineCodex {
   private closed = false;
+  login!: NativeLogin;
   private context?: PluginContext;
   private config: Config = {};
   private handoffTokenCapOverride?: number;
@@ -374,6 +376,7 @@ export class WindlineCodex {
   async prepareSettings(settings: RuntimeSettings): Promise<WindlineCodex> {
     const next = new WindlineCodex();
     next.locks = this.locks;
+    next.login = this.login;
     await next.initialize(this.context!, settings, true);
     return next;
   }
@@ -545,6 +548,7 @@ export class WindlineCodex {
 
   private async initialize(context: PluginContext, settings: RuntimeSettings, switching = false): Promise<void> {
     this.context = context;
+    this.login ??= new NativeLogin(context, ["sessions", "codex-home", "auth.json"], !!(context.config.apiKey || context.config.apiKeyEnv || context.config.apiKeySecret));
     this.applyRunDefaults(settings);
     const override = settings.disableCodexTools;
     const startup = context.config as Config;
@@ -650,16 +654,20 @@ export class WindlineCodex {
       throw new InferencePluginError("auth", `The configured API key environment variable is unavailable: ${this.config.apiKeyEnv}.`);
     }
     if (this.config.apiKeySecret) {
+      const reference = this.config.apiKeySecret;
+      const parsed = /^secret:([^:]+)(?::([^:]+))?$/.exec(reference);
+      const id = parsed?.[1] ?? reference;
       const providers = this.context!.scopes.providers("secret@1");
-      for (const provider of providers) {
+      const provider = parsed?.[2] ?? (providers.length === 1 ? providers[0] : undefined);
+      if (provider && providers.includes(provider) && (parsed || !reference.startsWith("secret:"))) {
         try {
-          const result = await this.context!.scopes.call("secret@1", provider, "get", { id: this.config.apiKeySecret }) as { value?: unknown };
-          if (typeof result?.value === "string" && result.value.length) {
+          const result = await this.context!.scopes.call("secret@1", provider, "get", { id }) as { value?: unknown };
+          if (typeof result?.value === "string" && result.value.trim()) {
             this.authSecretValue = result.value;
             this.authSecretHash = hash(result.value);
             return result.value;
           }
-        } catch { /* Try other configured secret providers; failure remains closed without a key. */ }
+        } catch { /* Do not expose provider diagnostics or try a different provider. */ }
       }
       throw new InferencePluginError("auth", "The configured Codex API key secret could not be read.");
     }
@@ -770,8 +778,10 @@ export class WindlineCodex {
 
   private async listModels(call: CallInfo): Promise<ModelInfo[]> {
     this.requirePermission(call, inferencePermissions.modelsRead);
-    await this.ensureServer();
-    return this.fetchModels();
+    return this.login.use(async () => {
+      await this.ensureServer();
+      return this.fetchModels();
+    });
   }
 
   private async fetchModels(force = false, signal?: AbortSignal): Promise<ModelInfo[]> {
@@ -910,7 +920,7 @@ export class WindlineCodex {
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
           this.validateRequest(effective);
-          result = await this.executeRun(runId, call, effective, opts, this.settingsValues().handoffTokenCap);
+          result = await this.login.use(() => this.executeRun(runId, call, effective, opts, this.settingsValues().handoffTokenCap));
         } catch (error) {
           const mapped = this.safeError(error);
           result = opts.signal?.aborted || mapped.code === "cancelled"
@@ -1885,120 +1895,124 @@ export class WindlineCodex {
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER));
       if (!req || !req.handoff || !req.model || req.instructions || (this.toolFreeCatalog && !this.toolFreeCatalog.models.has(req.model))) return { status: "unavailable" };
       throwIfAborted(opts.signal);
-      const rpc = await abortable(this.ensureServer(), opts.signal);
-      const sessionId = req.handoff.sessionId;
-      return await this.withSessionLock(sessionId, async () => {
-        throwIfAborted(opts.signal);
-        const record = await abortable(this.cache!.get(sessionId), opts.signal);
-        if (!record || !record.seen.length) return { status: "unavailable" };
-        const tools = canonToolSpecs(req.handoff.tools);
-        const promptHash = req.handoff.systemPromptHash ?? hash("");
-        const compatible = [false, true].some((allowNativeTools) => canResume(
-          record,
-          req.handoff,
-          this.compatibility(promptHash, tools, allowNativeTools),
-        ));
-        if (!compatible || missedHistory(record, req.handoff).length > 0) return { status: "unavailable" };
-        const boundary = [...req.handoff.entries].reverse().find((entry) =>
-          record.seen.some((seen) => seen.id === entry.id && seen.hash === entry.hash) ||
-          (entry.origin?.provider === PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId)),
-        )?.id;
-        if (!boundary) throw new InferencePluginError("provider_error", "Codex native compaction has no matching Windline history boundary.");
-        try {
-          await rpc.request("thread/resume", {
-            threadId: record.threadId,
-            excludeTurns: true,
-            model: req.model,
-            ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
-            approvalPolicy: "untrusted",
-            approvalsReviewer: "user",
-            sandbox: "read-only",
-            config: this.codexConfigOverrides(false, tools),
-          }, { signal: opts.signal });
-        } catch {
-          if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
-          this.warn("Thread resume failed during native compaction.");
-          return { status: "unavailable" };
-        }
-        let resolveDone!: () => void;
-        const done = new Promise<void>((resolve) => { resolveDone = resolve; });
-        let finished = false;
-        const state: CompactState = {
-          threadId: record.threadId,
-          awaitingTurnStart: true,
-          sawCompaction: false,
-          completed: false,
-          terminal: false,
-          finish: () => { if (!finished) { finished = true; resolveDone(); } },
-        };
-        this.compacting.set(record.threadId, state);
-        let interruptSent = false;
-        const interrupt = () => {
-          if (!state.turnId || interruptSent) return;
-          interruptSent = true;
-          void rpc.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }, { timeoutMs: 1_000 }).catch(() => undefined);
-        };
-        state.interrupt = interrupt;
-        const abort = () => {
-          if (state.terminal) return;
-          state.cancelled = true;
-          state.error = cancelledError("Native Codex compaction was cancelled.");
-          state.terminal = true;
-          interrupt();
-          state.finish();
-        };
-        opts.signal?.addEventListener("abort", abort, { once: true });
-        if (opts.signal?.aborted) abort();
-        let attempted = false;
-        try {
-          throwIfAborted(opts.signal);
-          attempted = true;
-          const startRequest = rpc.request("thread/compact/start", { threadId: record.threadId }, {
-            timeoutMs: Math.min(30_000, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT),
-            signal: opts.signal,
-          });
-          const startOutcome = await Promise.race([
-            startRequest.then(() => "accepted" as const),
-            done.then(() => "finished" as const),
-          ]);
-          if (startOutcome === "finished" && state.error) throw state.error;
-          if (startOutcome === "finished" && (state.cancelled || opts.signal?.aborted)) throw cancelledError("Native Codex compaction was cancelled.");
-          await startRequest;
-          await this.waitCompact(done, Math.min(TURN_TIMEOUT, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT));
-          if (opts.signal?.aborted || state.cancelled) throw cancelledError("Native Codex compaction was cancelled.");
-          if (state.error) throw state.error;
-          if (!state.completed || !state.sawCompaction) throw new InferencePluginError("provider_error", "Codex native compaction completed without a contextCompaction item.");
-          const report: CompactionReport = { owner: "harness", provider: PROVIDER, summary: null, coversThroughMessageId: boundary };
-          await this.cache!.set(sessionId, {
-            ...record,
-            seen: req.handoff.entries.map((entry) => ({ id: entry.id, hash: entry.hash })),
-            compactions: [...record.compactions, report],
-          });
-          await this.emitCompaction(call, req, report);
-          return { status: "compacted", report };
-        } catch (error) {
-          if (!state.terminal) {
-            state.terminal = true;
-            state.error = error;
-            interrupt();
-            state.finish();
-          }
-          if (attempted) await this.cache!.delete(sessionId);
-          if (opts.signal?.aborted || state.cancelled || error instanceof InferencePluginError && error.inferenceError.code === "cancelled") {
-            throw cancelledError("Native Codex compaction was cancelled.");
-          }
-          throw error;
-        } finally {
-          opts.signal?.removeEventListener("abort", abort);
-          if (attempted && state.terminal && !state.turnId) this.rememberRetiredCompact(state);
-          else this.clearRetiredCompact(record.threadId);
-        }
-      }, opts.signal);
+      return await this.login.use(() => this.compactSession(call, req, opts));
     } catch (error) {
       const mapped = this.safeError(error);
       if (opts.signal?.aborted || mapped.code === "cancelled") throw cancelledError("Native Codex compaction was cancelled.");
       throw new InferencePluginError(mapped.code, mapped.message, mapped.retryable);
     }
+  }
+
+  private async compactSession(call: CallInfo, req: InferenceCompactRequest, opts: InferenceCompactOptions): Promise<InferenceCompactResult> {
+    const rpc = await abortable(this.ensureServer(), opts.signal);
+    const sessionId = req.handoff.sessionId;
+    return await this.withSessionLock(sessionId, async () => {
+      throwIfAborted(opts.signal);
+      const record = await abortable(this.cache!.get(sessionId), opts.signal);
+      if (!record || !record.seen.length) return { status: "unavailable" };
+      const tools = canonToolSpecs(req.handoff.tools);
+      const promptHash = req.handoff.systemPromptHash ?? hash("");
+      const compatible = [false, true].some((allowNativeTools) => canResume(
+        record,
+        req.handoff,
+        this.compatibility(promptHash, tools, allowNativeTools),
+      ));
+      if (!compatible || missedHistory(record, req.handoff).length > 0) return { status: "unavailable" };
+      const boundary = [...req.handoff.entries].reverse().find((entry) =>
+        record.seen.some((seen) => seen.id === entry.id && seen.hash === entry.hash) ||
+        (entry.origin?.provider === PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId)),
+      )?.id;
+      if (!boundary) throw new InferencePluginError("provider_error", "Codex native compaction has no matching Windline history boundary.");
+      try {
+        await rpc.request("thread/resume", {
+          threadId: record.threadId,
+          excludeTurns: true,
+          model: req.model,
+          ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
+          approvalPolicy: "untrusted",
+          approvalsReviewer: "user",
+          sandbox: "read-only",
+          config: this.codexConfigOverrides(false, tools),
+        }, { signal: opts.signal });
+      } catch {
+        if (opts.signal?.aborted) throw cancelledError("Native Codex compaction was cancelled.");
+        this.warn("Thread resume failed during native compaction.");
+        return { status: "unavailable" };
+      }
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+      let finished = false;
+      const state: CompactState = {
+        threadId: record.threadId,
+        awaitingTurnStart: true,
+        sawCompaction: false,
+        completed: false,
+        terminal: false,
+        finish: () => { if (!finished) { finished = true; resolveDone(); } },
+      };
+      this.compacting.set(record.threadId, state);
+      let interruptSent = false;
+      const interrupt = () => {
+        if (!state.turnId || interruptSent) return;
+        interruptSent = true;
+        void rpc.request("turn/interrupt", { threadId: state.threadId, turnId: state.turnId }, { timeoutMs: 1_000 }).catch(() => undefined);
+      };
+      state.interrupt = interrupt;
+      const abort = () => {
+        if (state.terminal) return;
+        state.cancelled = true;
+        state.error = cancelledError("Native Codex compaction was cancelled.");
+        state.terminal = true;
+        interrupt();
+        state.finish();
+      };
+      opts.signal?.addEventListener("abort", abort, { once: true });
+      if (opts.signal?.aborted) abort();
+      let attempted = false;
+      try {
+        throwIfAborted(opts.signal);
+        attempted = true;
+        const startRequest = rpc.request("thread/compact/start", { threadId: record.threadId }, {
+          timeoutMs: Math.min(30_000, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT),
+          signal: opts.signal,
+        });
+        const startOutcome = await Promise.race([
+          startRequest.then(() => "accepted" as const),
+          done.then(() => "finished" as const),
+        ]);
+        if (startOutcome === "finished" && state.error) throw state.error;
+        if (startOutcome === "finished" && (state.cancelled || opts.signal?.aborted)) throw cancelledError("Native Codex compaction was cancelled.");
+        await startRequest;
+        await this.waitCompact(done, Math.min(TURN_TIMEOUT, this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT));
+        if (opts.signal?.aborted || state.cancelled) throw cancelledError("Native Codex compaction was cancelled.");
+        if (state.error) throw state.error;
+        if (!state.completed || !state.sawCompaction) throw new InferencePluginError("provider_error", "Codex native compaction completed without a contextCompaction item.");
+        const report: CompactionReport = { owner: "harness", provider: PROVIDER, summary: null, coversThroughMessageId: boundary };
+        await this.cache!.set(sessionId, {
+          ...record,
+          seen: req.handoff.entries.map((entry) => ({ id: entry.id, hash: entry.hash })),
+          compactions: [...record.compactions, report],
+        });
+        await this.emitCompaction(call, req, report);
+        return { status: "compacted", report };
+      } catch (error) {
+        if (!state.terminal) {
+          state.terminal = true;
+          state.error = error;
+          interrupt();
+          state.finish();
+        }
+        if (attempted) await this.cache!.delete(sessionId);
+        if (opts.signal?.aborted || state.cancelled || error instanceof InferencePluginError && error.inferenceError.code === "cancelled") {
+          throw cancelledError("Native Codex compaction was cancelled.");
+        }
+        throw error;
+      } finally {
+        opts.signal?.removeEventListener("abort", abort);
+        if (attempted && state.terminal && !state.turnId) this.rememberRetiredCompact(state);
+        else this.clearRetiredCompact(record.threadId);
+      }
+    }, opts.signal);
   }
 
   private async waitCompact(done: Promise<void>, timeoutMs: number): Promise<void> {

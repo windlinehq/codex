@@ -114,6 +114,23 @@ The browser login command prints the ChatGPT authorization URL and waits for the
 
 Headless setups can provide `apiKey`, name an environment variable with `apiKeyEnv`, or configure a `secret@1` provider and `apiKeySecret`. Windline resolves the key only when the app-server is first needed and sends it through `account/login/start` using Codex's ephemeral credential store. It does not put the key in the child process environment or Codex config file. `status` identifies this as configuration-managed auth, and `logout` reports that a configured key can be applied again on later provider use. Remove the API key setting to use ChatGPT OAuth as the provider's auth source.
 
+## Windline secret storage
+
+New file-based logins use Windline secrets when available. The native CLI still needs `sessions/codex-home/auth.json` under the plugin data directory during use. Windline restores it with mode 0600 for the operation, saves any refreshed credentials and removes the working copy after the last concurrent call. A crash or failed save can leave the private file behind. Check the file before retrying migration, which imports the local copy if it differs. Native OS keychain entries remain with the CLI.
+
+The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
+
+For `apiKeySecret`, use the full `secret:<id>:<provider>` reference. A raw ID or `secret:<id>` also works with a single provider.
+
+Grant the Core user attached to `plugin:windline-codex` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
+
+```sh
+windline permission grant "$user" secret.plugin.windline-codex.read secret.plugin.windline-codex.write secret.plugin.windline-codex.delete
+windline plugin codex migrate-secrets
+```
+
+Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
+
 ## Permissions for combined CLI and agent turns
 
 The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.

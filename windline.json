@@ -7,6 +7,9 @@
   "provides": ["inference@1", "settings@1"],
   "want": ["secret@1"],
   "permissions": [
+    "secret.plugin.windline-codex.read",
+    "secret.plugin.windline-codex.write",
+    "secret.plugin.windline-codex.delete",
     "settings.providers.windline-codex.read",
     "settings.providers.windline-codex.write"
   ],

@@ -26,6 +26,7 @@ async function createPlugin(options: {
   config?: Record<string, unknown>;
   scenario?: Record<string, unknown>;
   secretValue?: string;
+  providers?: string[];
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "windline-codex-auth-"));
   await writeFile(join(directory, "auth-scenario.json"), JSON.stringify(options.scenario ?? {}));
@@ -34,17 +35,18 @@ async function createPlugin(options: {
   await writeFile(executable, `#!/usr/bin/env node\nimport(${JSON.stringify(fixture)});\n`);
   await chmod(executable, 0o700);
 
-  const secretReads = { count: 0 };
+  const secretReads = { count: 0, last: [] as unknown[] };
   const context = {
     name: "windline-codex",
     dataDir: directory,
     missingWantedScopes: [],
     config: { codexPath: executable, interactionTimeoutMs: 500, ...options.config },
     scopes: {
-      providers(ref: string) { return ref === "secret@1" ? ["fixture-secret-provider"] : []; },
-      async call(_ref: string, _provider: string, method: string) {
+      providers(ref: string) { return ref === "secret@1" ? options.providers ?? ["fixture-secret-provider"] : []; },
+      async call(_ref: string, _provider: string, method: string, input: unknown) {
         if (method !== "get") throw new Error("Unexpected fixture scope method.");
         secretReads.count++;
+        secretReads.last = [_provider, input];
         return { value: options.secretValue ?? DUMMY_API_KEY };
       },
       as() { return this; },
@@ -222,4 +224,17 @@ describe("Codex authentication and process isolation", () => {
     for (const fingerprint of fingerprints) expect(fingerprint).toMatch(/^[a-f0-9]{64}$/);
     expect(fingerprints.join("\n")).not.toContain("@example.test");
   });
+});
+
+it("resolves qualified and unqualified references without sending an ID to the wrong provider", async () => {
+  for (const ref of ["secret:my-key", "secret:my-key:vault", "my-key"]) {
+    const { scope, secretReads } = await createPlugin({
+      config: { apiKeySecret: ref }, providers: ref.endsWith(":vault") ? ["other", "vault"] : ["vault"],
+    });
+    await scope.listModels({ caller: "auth-test" });
+    expect(secretReads.last).toEqual(["vault", { id: "my-key" }]);
+  }
+  const { scope, secretReads } = await createPlugin({ config: { apiKeySecret: "secret:my-key:absent" } });
+  await expect(scope.listModels({ caller: "auth-test" })).rejects.toThrow();
+  expect(secretReads.count).toBe(0);
 });
