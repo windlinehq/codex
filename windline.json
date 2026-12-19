@@ -4,40 +4,153 @@
   "displayName": "Codex",
   "icon": { "path": "src/icon.svg", "monochrome": true },
   "entry": "src/index.ts",
-  "provides": ["inference@1", "settings@1"],
+  "provides": ["inference@1"],
   "want": ["secret@1"],
   "permissions": [
     "secret.plugin.windline-codex.read",
     "secret.plugin.windline-codex.write",
     "secret.plugin.windline-codex.delete",
-    "settings.providers.windline-codex.read",
-    "settings.providers.windline-codex.write"
+    "config.plugins.windline-codex.read",
+    "config.plugins.windline-codex.write"
   ],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
-      "codexPath": { "type": "string", "minLength": 1 },
-      "modelProvider": { "type": "string", "minLength": 1 },
-      "apiKey": { "type": "string", "minLength": 1 },
-      "apiKeySecret": { "type": "string", "minLength": 1 },
-      "apiKeyEnv": { "type": "string", "minLength": 1 },
-      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 },
-      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
-      "interactionTimeoutMs": { "type": "integer", "minimum": 100, "maximum": 600000 },
-      "nativeSandbox": { "enum": ["read-only", "workspace-write"] },
-      "allowNativeTools": { "type": "boolean" },
-      "disableCodexTools": { "type": "boolean", "description": "Expose only caller tools with the verified Codex CLI and its bundled models. Overrides allowNativeTools." },
+      "codexPath": {
+        "type": "string",
+        "minLength": 1,
+        "title": "Codex executable",
+        "description": "Path or command used to start the Codex CLI."
+      },
+      "modelProvider": {
+        "type": "string",
+        "minLength": 1,
+        "title": "Model provider",
+        "description": "Optional Codex model provider name."
+      },
+      "apiKey": {
+        "type": "string",
+        "minLength": 1,
+        "writeOnly": true,
+        "title": "API key",
+        "description": "Sensitive. Prefer apiKeySecret with secret@1."
+      },
+      "apiKeySecret": {
+        "type": "string",
+        "minLength": 1,
+        "writeOnly": true,
+        "title": "API key secret reference",
+        "description": "secret@1 reference used for API key authentication."
+      },
+      "apiKeyEnv": {
+        "type": "string",
+        "minLength": 1,
+        "writeOnly": true,
+        "title": "API key environment variable",
+        "description": "Name of an environment variable containing the API key."
+      },
+      "sessionCacheTtlDays": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 365,
+        "title": "Operator session cache limit",
+        "description": "Upper limit in days for the user configurable session cache lifetime."
+      },
+      "handoffTokenCap": {
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 64000,
+        "title": "Operator handoff token limit",
+        "description": "Upper limit on history tokens included in new runs."
+      },
+      "interactionTimeoutMs": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 600000,
+        "title": "Operator request timeout limit",
+        "description": "Upper limit on the default Codex app-server request timeout in milliseconds."
+      },
+      "nativeSandbox": {
+        "enum": ["read-only", "workspace-write"],
+        "title": "Native tool sandbox",
+        "description": "Operator controlled sandbox for native Codex tools."
+      },
+      "allowNativeTools": {
+        "type": "boolean",
+        "title": "Allow native Codex tools",
+        "description": "Operator controlled opt-in. Inference callers also need the native tool permission."
+      },
+      "disableCodexTools": {
+        "type": "boolean",
+        "title": "Disable native Codex tools",
+        "description": "Operator controlled restriction to Windline tools and bundled models."
+      },
       "disabledTools": {
         "type": "array",
-        "description": "Disable built-ins by name or group. Shell commands and stdin share a switch, as do subagent tools and user input variants.",
-        "items": { "enum": [
-          "shell", "exec_command", "write_stdin",
-          "subagents", "spawn_agent", "send_input", "wait_agent", "resume_agent", "close_agent",
-          "list_agent_models", "followup_task", "interrupt_agent", "list_agents", "send_message",
-          "web_search", "view_image", "update_plan", "request_user_input", "request_user_input_async", "clock/sleep"
-        ] },
+        "title": "Operator disabled tools",
+        "description": "Operator controlled native tool groups or tool names that are always disabled.",
+        "items": {
+          "enum": [
+            "shell", "exec_command", "write_stdin",
+            "subagents", "spawn_agent", "send_input", "wait_agent", "resume_agent", "close_agent",
+            "list_agent_models", "followup_task", "interrupt_agent", "list_agents", "send_message",
+            "web_search", "view_image", "update_plan", "request_user_input", "request_user_input_async", "clock/sleep"
+          ]
+        },
         "uniqueItems": true
+      },
+      "userSessionCacheTtlDays": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 365,
+        "title": "Session cache lifetime",
+        "description": "Reuse cached Codex threads for 1 to 365 days, bounded by any operator configured limit.",
+        "default": 30,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "unit": "days" }
+      },
+      "userHandoffTokenCap": {
+        "type": "integer",
+        "minimum": 1024,
+        "maximum": 64000,
+        "title": "Handoff history token cap",
+        "description": "Maximum history tokens included in new runs, bounded by any operator configured limit.",
+        "default": 16000,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "unit": "tokens" }
+      },
+      "userInteractionTimeoutMs": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 600000,
+        "title": "App-server request timeout",
+        "description": "Default RPC deadline in milliseconds, bounded by any operator configured limit.",
+        "default": 60000,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "control": "duration", "unit": "ms" }
+      },
+      "userDisableCodexTools": {
+        "type": "boolean",
+        "title": "Use Windline tools only",
+        "description": "Restricts new requests to Windline tools and bundled models. This can add an operator restriction but cannot remove one.",
+        "default": false,
+        "x-windline": { "editable": true, "live": true, "group": "Codex tools" }
+      },
+      "userDisabledTools": {
+        "type": "array",
+        "title": "Disabled native tool groups",
+        "description": "Adds tool group restrictions for new requests. Operator disabled groups remain disabled.",
+        "items": {
+          "enum": ["shell", "subagents", "web_search", "view_image", "update_plan", "request_user_input", "clock/sleep"]
+        },
+        "uniqueItems": true,
+        "default": [],
+        "x-windline": { "editable": true, "live": true, "group": "Native tools", "control": "multiselect", "options": "codex-native-tool-groups" }
+      },
+      "pauseNewRuns": {
+        "type": "boolean",
+        "title": "Pause new inference runs",
+        "description": "Pauses new inference runs immediately. Active runs and model discovery continue.",
+        "default": false,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime" }
       }
     },
     "additionalProperties": false

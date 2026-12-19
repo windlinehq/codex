@@ -40,7 +40,7 @@ async function createPlugin(options: {
     name: "windline-codex",
     dataDir: directory,
     missingWantedScopes: [],
-    config: { codexPath: executable, interactionTimeoutMs: 500, ...options.config },
+    config: { get: () => ({ codexPath: executable, interactionTimeoutMs: 500, ...options.config }) },
     scopes: {
       providers(ref: string) { return ref === "secret@1" ? options.providers ?? ["fixture-secret-provider"] : []; },
       async call(_ref: string, _provider: string, method: string, input: unknown) {

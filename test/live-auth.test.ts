@@ -192,7 +192,7 @@ liveTest("provisions a dummy API key through the installed CLI without model cal
       name: "windline-codex-live-auth-test",
       dataDir,
       missingWantedScopes: [],
-      config: { codexPath: wrapperPath, apiKey: DUMMY_API_KEY, interactionTimeoutMs: 30_000 },
+      config: { get: () => ({ codexPath: wrapperPath, apiKey: DUMMY_API_KEY, interactionTimeoutMs: 30_000 }) },
       scopes: {
         providers() { return []; },
         async call() { throw new Error("The live auth fixture must not read host secrets."); },

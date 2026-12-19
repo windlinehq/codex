@@ -4,8 +4,8 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { expect, it } from "bun:test";
-import { settingsPermissions, type SettingsResult } from "@windline/sdk";
-import { callScope } from "./fixtures/probe-state.js";
+import { configPermissions, type ConfigDescription } from "@windline/sdk";
+import { callConfig, callScope } from "./fixtures/probe-state.js";
 import { createHarness, entry, handoff, type TestHarness } from "./fixtures/harness.js";
 
 const cliPath = process.env.WINDLINE_CODEX_CLI ?? process.env.PATH?.split(delimiter)
@@ -484,7 +484,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(objectNames(requests.at(-1)?.body.tools)).toEqual(["apply_patch"]);
 
     await harness.dispose();
-    harness = await createHarness({ codexPath: wrapperPath, pluginConfig: { disableCodexTools: true, allowNativeTools: true } });
+    harness = await createHarness({ codexPath: wrapperPath, pluginConfig: { userDisableCodexTools: true, allowNativeTools: true } });
     harness.enableTestPermissions();
     const restrictedCapabilities = await harness.call("getCapabilities");
     expect(restrictedCapabilities).toMatchObject({
@@ -539,19 +539,12 @@ liveTest("drives the plugin through the installed app-server and local Responses
 
     const { core } = harness;
     const plugin = "windline-codex";
-    const permissions = [settingsPermissions.read(plugin), settingsPermissions.write(plugin)];
+    const permissions = [configPermissions.read(plugin), configPermissions.write(plugin)];
     for (const permission of permissions) core.permissions.grantUserPermission("root", permission);
-    const { delegation } = core.tokens.signDelegation({ token: core.getRootCliToken(), plugin, permissions });
-    const opened = await callScope("settings@1", plugin, "open", { delegation }) as SettingsResult;
-    if (!opened.ok) throw new Error(opened.code);
-    let snapshot = opened.snapshot;
+    const token = core.getRootCliToken();
+    let snapshot = await callConfig("describe", token, plugin) as ConfigDescription;
     async function toggle(disabled: boolean) {
-      const response = await callScope("settings@1", plugin, "change", {
-        delegation, sessionId: snapshot.sessionId, revision: snapshot.revision,
-        inputId: "disableCodexTools", mode: "live", op: "set", value: disabled,
-      }) as SettingsResult;
-      if (!response.ok) throw new Error(response.code);
-      snapshot = response.snapshot;
+      snapshot = await callConfig("patch", token, plugin, snapshot.revision, { userDisableCodexTools: disabled }) as ConfigDescription;
     }
 
     // Change the setting in the middle of a tool call. The next request of
@@ -572,19 +565,11 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(requests.length - beforeToggle).toBe(2);
     expect(objectNames(requests.at(-1)?.body.tools).sort()).toEqual(["read", "shell", "tool_call", "tool_search", "windline"]);
     expect((await harness.call("getCapabilities")).nativeToolsDisabled).toBe(false);
-    // Verify the tools actually sent to the local Responses fixture, including
-    // groups that share one switch, after a settings-driven server change.
-    const session = { delegation, sessionId: snapshot.sessionId };
-    for (const inputId of ["native.shell", "native.subagents", "native.view_image"]) {
-      const changed = await callScope("settings@1", plugin, "change", {
-        ...session, revision: snapshot.revision, inputId, mode: "configured", op: "set", value: false,
-      }) as SettingsResult;
-      if (!changed.ok) throw new Error(changed.code);
-      snapshot = changed.snapshot;
-    }
-    const saved = await callScope("settings@1", plugin, "save", { ...session, revision: snapshot.revision }) as SettingsResult;
-    if (!saved.ok) throw new Error(saved.code);
-    snapshot = saved.snapshot;
+    // Verify group restrictions after committing a whole top-level config key.
+    snapshot = await callConfig("patch", token, plugin, snapshot.revision, {
+      userDisabledTools: ["shell", "subagents", "view_image"],
+    }) as ConfigDescription;
+    expect(snapshot.values.userDisabledTools).toEqual(["shell", "subagents", "view_image"]);
     for (const disabled of [false, true]) {
       if (disabled) await toggle(true);
       const result = await harness.call("run", {

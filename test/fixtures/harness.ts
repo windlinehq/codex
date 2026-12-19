@@ -2,6 +2,7 @@ import { access, chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { configPermissions } from "@windline/sdk";
 import { callScope, readEventEnds, resetEventEnds } from "./probe-state.js";
 
 const repoRoot = resolve(import.meta.dir, "../..");
@@ -96,7 +97,7 @@ export async function createHarness(options: {
   await writeFile(join(probeDir, "windline.json"), JSON.stringify({
     name: "test-probe",
     entry: "probe.ts",
-    want: ["inference@1", "settings@1", ...(options.withAgent ? ["agent@1"] : [])],
+    want: ["inference@1", ...(options.withAgent ? ["agent@1"] : [])],
     hooks: ["inference@1:RunStart", "inference@1:Compaction"],
   }));
   await writeFile(join(probeDir, "probe.ts"), `import { bindProbeContext, recordEventEnd } from ${JSON.stringify(probeStateUrl)};\nexport default { hooks: { "inference@1:RunStart": { end(end: unknown) { recordEventEnd(end); } }, "inference@1:Compaction": { end(end: unknown) { recordEventEnd(end); } } }, init(context: unknown) { bindProbeContext(context); } };\n`);
@@ -142,11 +143,11 @@ export async function createHarness(options: {
     enableTestPermissions() {
       for (const permission of [
         "inference.models.read",
-        "settings.providers.windline-codex.read",
-        "settings.providers.windline-codex.write",
         "inference.run",
         "inference.providers.windline-codex.run",
         "agent.sessions.create",
+        configPermissions.read("windline-codex"),
+        configPermissions.write("windline-codex"),
       ]) grantPermission("test-probe", permission);
       // windline-agent calls inference providers under its own plugin principal.
       grantPermission("windline-agent", "inference.models.read");

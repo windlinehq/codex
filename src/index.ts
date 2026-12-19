@@ -1,19 +1,16 @@
-import {
-  createSettingsProvider,
-  SETTINGS_EDITABLE_FIELDS,
-  SETTINGS_EVENT_SCHEMAS,
-  type InferenceScopeProvider,
-  type PluginContext,
-  type PluginRunInvocation,
-  type SettingsItem,
-  type SettingsPatch,
-  type SettingsScopeProvider,
+import type {
+  ConfigDetails,
+  ConfigRecord,
+  InferenceScopeProvider,
+  PluginContext,
+  PluginDefinition,
+  PluginRunInvocation,
 } from "@windline/sdk";
 import { InferencePluginError } from "./errors.js";
 import { WindlineCodex } from "./codex.js";
 import { runCodexCli } from "./cli.js";
 import { groups, toolLabels } from "./native.js";
-import { RuntimeSettingsStore } from "./settings-store.js";
+import { needsNewCodexServer, parseCodexConfig, validateCodexConfig } from "./config.js";
 
 const inferenceEditableFields = {
   "inference@1:RunStart": ["/model", "/effort", "/fast", "/maxOutputTokens"],
@@ -59,12 +56,11 @@ const inferenceEventSchemas = {
   },
 } as const;
 
-const editableFields = { ...SETTINGS_EDITABLE_FIELDS, ...inferenceEditableFields } as const;
-const eventSchemas = { ...SETTINGS_EVENT_SCHEMAS, ...inferenceEventSchemas } as const;
-
 const methodNames = ["getCapabilities", "listModels", "run", "compact"] as const satisfies ReadonlyArray<keyof InferenceScopeProvider>;
 let codex: WindlineCodex | undefined;
-let settings: ReturnType<typeof createSettingsProvider> | undefined;
+let unsubscribeConfig: (() => void) | undefined;
+let configChanges: Promise<void> = Promise.resolve();
+let stopping = false;
 const activeCalls = new Map<WindlineCodex, number>();
 
 async function withCodex<T>(operation: (runtime: WindlineCodex) => Promise<T>): Promise<T> {
@@ -98,95 +94,71 @@ const inferenceScope = new Proxy(Object.create(null) as InferenceScopeProvider, 
   },
 });
 
-const settingsMethodNames = ["open", "refresh", "change", "save", "discard", "action", "close"] as const satisfies ReadonlyArray<keyof SettingsScopeProvider>;
-const settingsScope = new Proxy(Object.create(null) as SettingsScopeProvider, {
-  ownKeys: () => [...settingsMethodNames],
-  getOwnPropertyDescriptor(_target, property) {
-    if (typeof property !== "string" || !settingsMethodNames.includes(property as typeof settingsMethodNames[number])) return undefined;
-    return {
-      configurable: true,
-      enumerable: true,
-      value: (...args: unknown[]) => {
-        if (!settings) throw new Error("windline-codex settings have not finished initializing.");
-        const implementation = settings.scope[property as keyof SettingsScopeProvider] as (...values: unknown[]) => unknown;
-        return implementation(...args);
-      },
-    };
+async function applyConfigChange(nextValues: ConfigRecord, previousValues: ConfigRecord): Promise<void> {
+  if (stopping || !codex) return;
+  const nextConfig = parseCodexConfig(nextValues);
+  const previousConfig = parseCodexConfig(previousValues);
+  const previousRuntime = codex;
+  if (!needsNewCodexServer(previousConfig, nextConfig)) {
+    previousRuntime.applyLiveConfig(nextConfig);
+    return;
+  }
+
+  const nextRuntime = await previousRuntime.prepareConfig(nextConfig);
+  if (stopping || codex !== previousRuntime) {
+    await nextRuntime.close();
+    return;
+  }
+  codex = nextRuntime;
+  if (!activeCalls.has(previousRuntime)) await previousRuntime.close();
+}
+
+function queueConfigChange(context: PluginContext, next: ConfigRecord, previous: ConfigRecord): Promise<void> {
+  const update = configChanges.then(() => applyConfigChange(next, previous));
+  configChanges = update.catch(() => {
+    try { context.log("Could not apply the committed Codex configuration. Restart Windline to retry."); } catch { /* Logging must not interrupt Core. */ }
+  });
+  return configChanges;
+}
+
+function describeConfig(): ConfigDetails {
+  return {
+    options: {
+      "codex-native-tool-groups": groups.map(group => {
+        const disabled = codex ? !codex.canUserDisableNativeGroup(group) : false;
+        return {
+          value: group,
+          label: toolLabels[group],
+          description: disabled
+            ? "This group is controlled by operator configuration."
+            : "Adds a restriction for new requests that use native Codex tools.",
+          ...(disabled ? { disabled: true } : {}),
+        };
+      }),
+    },
+    displays: codex?.configDisplays() ?? [{ title: "Codex tool access", text: "Runtime status is not available yet.", tone: "neutral" }],
+  };
+}
+
+const plugin: PluginDefinition = {
+  config: {
+    validate: validateCodexConfig,
+    describe: () => describeConfig(),
   },
-});
-
-function settingsItems(): SettingsItem[] {
-  const values = codex!.settingsValues();
-  return [{ kind: "group", id: "runtime", label: "Runtime", items: [
-    { kind: "input", id: "handoffTokenCap", label: "Handoff history token cap", description: "Maximum history tokens included in new runs. Clearing restores the startup config or the 16,000-token default.", type: "number", mode: "configured", min: 1_024, max: 64_000, step: 1, unit: "tokens", value: values.handoffTokenCap, default: values.handoffTokenCapDefault },
-    { kind: "input", id: "enabled", label: "Accept new inference runs", description: "Disabling rejects new inference calls. Active runs and model discovery continue.", type: "boolean", mode: "live", value: values.enabled, default: true },
-    { kind: "input", id: "disableCodexTools", label: "Disable Codex Tools", description: values.catalogError ?? "Use only Windline tools for new requests. Requires Codex CLI 0.178.0 and limits model selection to bundled models.", type: "boolean", mode: "live", value: values.disableCodexTools, default: values.disableCodexToolsDefault },
-    { kind: "input", id: "interactionTimeoutMs", label: "App-server request timeout", type: "duration", mode: "configured",
-      minMs: 100, maxMs: 600000, value: values.interactionTimeoutMs, default: values.interactionTimeoutDefault },
-    { kind: "input", id: "sessionCacheTtlDays", label: "Session cache lifetime", type: "number", mode: "configured",
-      min: 1, max: 365, step: 1, unit: "days", value: values.sessionCacheTtlDays, default: values.sessionCacheTtlDefault },
-  ] }, {
-    kind: "group", id: "nativeTools", label: "Native tools",
-    items: groups.map(group => {
-      const allowed = values.allowNativeTools && !values.configuredDisabledGroups.has(group);
-      const reason = !allowed ? "Disabled by startup configuration."
-        : values.disableCodexTools ? "Turn off Disable Codex Tools to use individual switches." : undefined;
-      return {
-        kind: "input", id: `native.${group}`, label: toolLabels[group], mode: "configured", type: "boolean",
-        value: allowed && !values.disabledGroups.has(group), default: allowed,
-        ...(reason ? { disabled: true, disabledReason: reason } : {}),
-      };
-    }),
-  }];
-}
-
-function needsServer(patch: SettingsPatch) {
-  return Object.keys(patch).some(key => key !== "enabled" && key !== "handoffTokenCap");
-}
-
-export default {
-  scopes: { "inference@1": inferenceScope, "settings@1": settingsScope },
-  editableFields,
-  eventSchemas,
+  scopes: { "inference@1": inferenceScope },
+  editableFields: inferenceEditableFields,
+  eventSchemas: inferenceEventSchemas,
   async init(context: PluginContext): Promise<void> {
-    const store = await RuntimeSettingsStore.open(context.dataDir);
-    codex = await WindlineCodex.open(context, store.preview());
-    let prepared: WindlineCodex | undefined;
-    settings = createSettingsProvider(context, {
-      title: "Codex",
-      items: settingsItems,
-      validate: async patch => {
-        if (!needsServer(patch)) return [];
-        prepared = undefined;
-        try {
-          prepared = await codex!.prepareSettings(store.preview(patch));
-          return [];
-        } catch (error) {
-          return [{ inputId: Object.keys(patch)[0]!, message: error instanceof InferencePluginError ? error.message : "Could not prepare Codex settings." }];
-        }
-      },
-      commit: async patch => {
-        // The SDK serializes validation and commit. Servers start lazily, so
-        // an abandoned or rejected change never starts a second process.
-        if (!needsServer(patch)) {
-          await store.apply(patch);
-          codex!.applyRunDefaults(store.preview());
-          return;
-        }
-        const previous = codex!;
-        if (!prepared) throw new Error("Codex tool mode was not validated.");
-        const next = prepared;
-        prepared = undefined;
-        await store.apply(patch);
-        if (codex !== previous) throw new Error("Codex unloaded during the setting change.");
-        codex = next;
-        if (previous !== next && !activeCalls.has(previous)) await previous.close();
-      },
-    });
+    stopping = false;
+    const config = parseCodexConfig(context.config.get());
+    codex = await WindlineCodex.open(context, config);
+    unsubscribeConfig = context.config.onChange((next, previous) => queueConfigChange(context, next, previous));
   },
   async unload(): Promise<void> {
-    await settings?.dispose();
-    settings = undefined;
+    stopping = true;
+    unsubscribeConfig?.();
+    unsubscribeConfig = undefined;
+    await configChanges;
     const runtimes = new Set(activeCalls.keys());
     if (codex) runtimes.add(codex);
     codex = undefined;
@@ -200,3 +172,5 @@ export default {
     return withCodex(runtime => runtime.login.cli(args, () => runCodexCli(runtime, args)));
   },
 };
+
+export default plugin;

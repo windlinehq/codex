@@ -52,7 +52,7 @@ export const toolLabels: Record<Group, string> = {
   "clock/sleep": "Sleep",
 };
 
-export function disabledToolGroups(names: string[] = []): Set<Group> {
+export function disabledToolGroups(names: readonly string[] = []): Set<Group> {
   const disabled = new Set<Group>();
   if (!Array.isArray(names)) throw new TypeError("disabledTools must be an array.");
   for (const name of names) {
@@ -107,7 +107,7 @@ export function nativeToolCapabilities(disabled: ReadonlySet<Group> = new Set(),
       enabledByDefault: allowNative && !disabled.has(group),
       description: TOOL_GROUPS[group].length > 1
         ? `Shares the ${group} switch with ${TOOL_GROUPS[group].filter((other) => other !== name).join(", ")}.`
-        : `Disable with windline-codex.disabledTools using "${name}".`,
+        : `Disable the ${group} group with windline-codex.userDisabledTools or the operator's disabledTools configuration.`,
     }))),
   ];
 }

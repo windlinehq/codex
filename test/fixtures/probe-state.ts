@@ -2,6 +2,12 @@ type ProbeContext = {
   scopes: {
     call(ref: string, providerName: string, method: string, ...args: unknown[]): Promise<unknown>;
   };
+  config: {
+    list(token: string): Promise<unknown>;
+    describe(token: string, plugin: string, draft?: unknown): Promise<unknown>;
+    patch(token: string, plugin: string, revision: number, patch: unknown): Promise<unknown>;
+    action(token: string, plugin: string, revision: number, id: string, input?: unknown, confirmed?: boolean): Promise<unknown>;
+  };
 };
 
 let context: ProbeContext | undefined;
@@ -15,6 +21,12 @@ export function bindProbeContext(value: unknown): void {
 export function callScope(ref: string, providerName: string, method: string, ...args: unknown[]): Promise<unknown> {
   if (!context) throw new Error("Core probe plugin has not initialized.");
   return context.scopes.call(ref, providerName, method, ...args);
+}
+
+export function callConfig(method: "list" | "describe" | "patch" | "action", ...args: unknown[]): Promise<unknown> {
+  if (!context) throw new Error("Core probe plugin has not initialized.");
+  const operation = context.config[method] as (...values: unknown[]) => Promise<unknown>;
+  return Reflect.apply(operation, context.config, args);
 }
 
 export function recordEventEnd(value: unknown): void {
