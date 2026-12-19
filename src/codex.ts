@@ -23,7 +23,6 @@ import type {
   ModelInfo,
   ProviderCapabilities,
   ReasoningEffort,
-  SettingsPatch,
   TokenUsage,
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
@@ -33,7 +32,8 @@ import { historyItems, turnInput } from "./handoff.js";
 import { asInferenceError, InferencePluginError } from "./errors.js";
 import { prepareToolFreeCatalog } from "./catalog.js";
 import { CodexAppServer, type RpcMessage } from "./rpc.js";
-import { disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToolSettings } from "./native.js";
+import type { RuntimeSettings } from "./settings-store.js";
+import { groups, disabledToolGroups, nativeToolCapabilities, nativeToolResult, nativeToolSettings } from "./native.js";
 
 const PROVIDER = "windline-codex";
 const DEFAULT_INTERACTION_TIMEOUT = 60_000;
@@ -362,21 +362,18 @@ export class WindlineCodex {
   private cliLoginInProgress = false;
   private readonly methodNames = new Set(["getCapabilities", "listModels", "run", "compact"]);
 
-  static async open(context: PluginContext, disableCodexTools?: boolean): Promise<WindlineCodex> {
+  static async open(context: PluginContext, settings: RuntimeSettings = {}): Promise<WindlineCodex> {
     const plugin = new WindlineCodex();
-    await plugin.initialize(context, disableCodexTools);
+    await plugin.initialize(context, settings);
     return plugin;
   }
 
   // Each app-server reads its catalog at launch. Keep in-flight requests on
   // their original server while serializing writes to the same session cache.
-  async prepareToolMode(disabled: boolean): Promise<WindlineCodex> {
-    if (disabled === this.settingsValues().disableCodexTools && !this.catalogError) return this;
+  async prepareSettings(settings: RuntimeSettings): Promise<WindlineCodex> {
     const next = new WindlineCodex();
     next.locks = this.locks;
-    next.acceptingRuns = this.acceptingRuns;
-    next.handoffTokenCapOverride = this.handoffTokenCapOverride;
-    await next.initialize(this.context!, disabled, true);
+    await next.initialize(this.context!, settings, true);
     return next;
   }
 
@@ -398,7 +395,15 @@ export class WindlineCodex {
   }
 
   settingsValues() {
+    const startup = this.context!.config as Config;
     return {
+      interactionTimeoutMs: this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT,
+      interactionTimeoutDefault: startup.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT,
+      sessionCacheTtlDays: this.config.sessionCacheTtlDays ?? 30,
+      sessionCacheTtlDefault: startup.sessionCacheTtlDays ?? 30,
+      disabledGroups: this.disabledGroups,
+      configuredDisabledGroups: disabledToolGroups(startup.disabledTools),
+      allowNativeTools: startup.allowNativeTools === true,
       handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? DEFAULT_TOKEN_CAP,
       handoffTokenCapDefault: this.config.handoffTokenCap ?? DEFAULT_TOKEN_CAP,
       enabled: this.acceptingRuns,
@@ -408,23 +413,9 @@ export class WindlineCodex {
     };
   }
 
-  applySettings(patch: SettingsPatch): void {
-    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
-      throw new TypeError("Unsupported runtime setting.");
-    }
-    if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
-      (typeof patch.handoffTokenCap !== "number" || !Number.isSafeInteger(patch.handoffTokenCap) || patch.handoffTokenCap < 1_024 || patch.handoffTokenCap > 64_000)) {
-      throw new TypeError("Invalid handoff token cap.");
-    }
-    if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
-      throw new TypeError("Invalid enabled setting.");
-    }
-    if (Object.hasOwn(patch, "handoffTokenCap")) {
-      this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
-    }
-    if (Object.hasOwn(patch, "enabled")) {
-      this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
-    }
+  applyRunDefaults(settings: RuntimeSettings): void {
+    this.handoffTokenCapOverride = settings.handoffTokenCap;
+    this.acceptingRuns = settings.enabled ?? true;
   }
 
   async close(): Promise<void> {
@@ -551,9 +542,16 @@ export class WindlineCodex {
     return this.fetchModels(true);
   }
 
-  private async initialize(context: PluginContext, override?: boolean, switching = false): Promise<void> {
+  private async initialize(context: PluginContext, settings: RuntimeSettings, switching = false): Promise<void> {
     this.context = context;
-    this.config = context.config as Config;
+    this.applyRunDefaults(settings);
+    const override = settings.disableCodexTools;
+    const startup = context.config as Config;
+    this.config = {
+      ...startup,
+      sessionCacheTtlDays: settings.sessionCacheTtlDays ?? startup.sessionCacheTtlDays,
+      interactionTimeoutMs: settings.interactionTimeoutMs ?? startup.interactionTimeoutMs,
+    };
     this.disabledGroups = disabledToolGroups(this.config.disabledTools);
     const sessionRoot = join(context.dataDir, "sessions");
     const codexHome = join(sessionRoot, "codex-home");
@@ -575,13 +573,18 @@ export class WindlineCodex {
       }
     }
     if (!switching) await this.writeProfile(codexHome);
+    // The shared profile contains only operator defaults. Apply narrower
+    // choices to this server and to every thread it opens.
+    const excluded = groups.filter(group => settings[`native.${group}`] === false);
+    for (const group of excluded) this.disabledGroups.add(group);
     this.rpc = new CodexAppServer(
       this.config.codexPath || "codex",
       codexHome,
       processHome,
       resolve(context.dataDir),
       this.config.interactionTimeoutMs ?? DEFAULT_INTERACTION_TIMEOUT,
-      this.toolFreeCatalog ? this.toolSettings(false) : {},
+      this.toolFreeCatalog ? this.toolSettings(false)
+        : excluded.length ? this.toolSettings(this.config.allowNativeTools === true) : {},
     );
     this.rpc.onMessage((message) => this.onRpcMessage(message));
     this.rpc.onServerRequest((message) => this.onServerRequest(message));

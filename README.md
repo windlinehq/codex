@@ -71,7 +71,13 @@ The adapter applies the tool policy at app-server startup and to new and resumed
 
 The model catalog includes hidden entries so saved sessions can still resolve them. Windline pickers use the provider’s visibility metadata and prioritize its default model. The Fast toggle uses the service tier advertised by each model, including `priority` on current Codex versions. Switching Fast off explicitly requests the standard tier.
 
-The provider exposes three controls under **Runtime** in `settings@1`.
+The provider exposes two groups in `settings@1`.
+
+- **Native tools** lets you disable individual groups from the table above. Startup exclusions and the master switch take precedence.
+- **App-server request timeout** sets the default RPC deadline (100 to 600,000 ms, default 60,000).
+- **Session cache lifetime** sets the reuse limit from 1 to 365 days, default 30.
+
+Save these settings to apply them to subsequent calls. Active calls keep their original server.
 
 - **Disable Codex Tools** applies to new requests. Active requests keep their current tools.
 - **Accept new inference runs** pauses or resumes new runs immediately. Model discovery stays available.

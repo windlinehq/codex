@@ -41,7 +41,16 @@ const TOOL_GROUPS = {
 } as const;
 
 type Group = keyof typeof TOOL_GROUPS;
-const groups = Object.keys(TOOL_GROUPS) as Group[];
+export const groups = Object.keys(TOOL_GROUPS) as Group[];
+export const toolLabels: Record<Group, string> = {
+  shell: "Shell commands and stdin",
+  subagents: "Subagents",
+  web_search: "Web search",
+  view_image: "View images",
+  update_plan: "Update plans",
+  request_user_input: "Ask the user",
+  "clock/sleep": "Sleep",
+};
 
 export function disabledToolGroups(names: string[] = []): Set<Group> {
   const disabled = new Set<Group>();

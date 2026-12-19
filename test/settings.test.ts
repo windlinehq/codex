@@ -180,3 +180,53 @@ if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; else echo '{"models":[
   await plugin.init(context);
   expect((await inference.getCapabilities(call)).nativeToolsDisabled).toBe(false);
 });
+
+it("saves server settings together and respects tools excluded at startup", async () => {
+  const root = await mkdtemp(join(tmpdir(), "windline-codex-settings-"));
+  roots.push(root);
+  const context = {
+    name: "windline-codex",
+    config: { allowNativeTools: true, disabledTools: ["write_stdin"], interactionTimeoutMs: 4000 },
+    dataDir: join(root, "data"),
+    permissions: { check: () => ({ allowed: true }) },
+    tokens: { verifyDelegation: () => ({ userId: "settings-test-user", permissions: ["settings.providers.*"] }) },
+    emit: async () => ({ cancelled: false, cancels: [], errors: [] }),
+  } as unknown as PluginContext;
+  await plugin.init(context);
+  const call = { caller: "settings-test" };
+  const delegation = "settings-proof";
+  const settings = callableSettings(plugin.scopes["settings@1"]);
+  const inference = callableInference(plugin.scopes["inference@1"]);
+  const opened = await settings.open(call, { delegation });
+  if (!opened.ok) throw new Error(opened.code);
+  let { snapshot } = opened;
+  expect(findInput(snapshot.items, "native.shell")).toMatchObject({ disabled: true, value: false });
+  const search = async () => (await inference.getCapabilities(call)).unmediatedNativeTools
+    ?.find(tool => tool.name === "web_search")?.enabledByDefault;
+  const proof = () => ({ sessionId: snapshot.sessionId, revision: snapshot.revision, delegation });
+  for (const [inputId, value] of Object.entries({
+    "native.web_search": false, sessionCacheTtlDays: 7, interactionTimeoutMs: 2500, handoffTokenCap: 8192,
+  })) {
+    const changed = await settings.change(call, { ...proof(), inputId, mode: "configured", op: "set", value });
+    if (!changed.ok) throw new Error(changed.code);
+    snapshot = changed.snapshot;
+  }
+  expect(await search()).toBe(true);
+  const saved = await settings.save(call, proof());
+  if (!saved.ok) throw new Error(saved.code);
+  expect(await search()).toBe(false);
+  await plugin.unload();
+  await plugin.init(context);
+  const reopened = await settings.open(call, { delegation });
+  if (!reopened.ok) throw new Error(reopened.code);
+  snapshot = reopened.snapshot;
+  expect(await search()).toBe(false);
+  expect(findInput(snapshot.items, "sessionCacheTtlDays")?.value).toBe(7);
+  expect(findInput(snapshot.items, "handoffTokenCap")?.value).toBe(8192);
+  expect(findInput(snapshot.items, "interactionTimeoutMs")).toMatchObject({ default: 4000, value: 2500 });
+  const cleared = await settings.change(call, { ...proof(), inputId: "native.web_search", mode: "configured", op: "clear" });
+  if (!cleared.ok) throw new Error(cleared.code);
+  snapshot = cleared.snapshot;
+  expect((await settings.save(call, proof())).ok).toBe(true);
+  expect(await search()).toBe(true);
+});

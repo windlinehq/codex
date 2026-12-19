@@ -4,7 +4,11 @@ import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SettingsPatch } from "@windline/sdk";
 
-export type RuntimeSettings = {
+import { groups } from "./native.js";
+
+export type RuntimeSettings = Partial<Record<`native.${typeof groups[number]}`, boolean>> & {
+  sessionCacheTtlDays?: number;
+  interactionTimeoutMs?: number;
   handoffTokenCap?: number;
   enabled?: boolean;
   disableCodexTools?: boolean;
@@ -22,24 +26,22 @@ function parseSettings(value: unknown): RuntimeSettings {
     throw new Error("Runtime settings file is invalid.");
   }
   const stored = value.values;
-  if (Object.keys(stored).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "disableCodexTools")) {
-    throw new Error("Runtime settings file is invalid.");
-  }
   const result: RuntimeSettings = {};
-  if (Object.hasOwn(stored, "handoffTokenCap")) {
-    const cap = stored.handoffTokenCap;
-    if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1_024 || cap > 64_000) {
-      throw new Error("Runtime settings file is invalid.");
+  for (const [key, entry] of Object.entries(stored)) {
+    if (key === "enabled" || key === "disableCodexTools") {
+      if (typeof entry !== "boolean") throw new Error("Invalid boolean setting.");
+      result[key] = entry;
+    } else if (key === "handoffTokenCap" || key === "interactionTimeoutMs" || key === "sessionCacheTtlDays") {
+      const [min, max] = key === "handoffTokenCap" ? [1024, 64000] : key === "interactionTimeoutMs" ? [100, 600000] : [1, 365];
+      if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry < min || entry > max) {
+        throw new Error(`Invalid ${key} setting.`);
+      }
+      result[key] = entry;
+    } else {
+      const group = groups.find(name => key === `native.${name}`);
+      if (!group || typeof entry !== "boolean") throw new Error("Invalid Codex tool setting.");
+      result[`native.${group}`] = entry;
     }
-    result.handoffTokenCap = cap;
-  }
-  if (Object.hasOwn(stored, "disableCodexTools")) {
-    if (typeof stored.disableCodexTools !== "boolean") throw new Error("Runtime settings file is invalid.");
-    result.disableCodexTools = stored.disableCodexTools;
-  }
-  if (Object.hasOwn(stored, "enabled")) {
-    if (typeof stored.enabled !== "boolean") throw new Error("Runtime settings file is invalid.");
-    result.enabled = stored.enabled;
   }
   return result;
 }
@@ -56,27 +58,16 @@ export class RuntimeSettingsStore {
     return new RuntimeSettingsStore(dataDir, await readSettings(join(dataDir, SETTINGS_FILE)));
   }
 
-  patch(): RuntimeSettings {
-    return { ...this.values };
+  preview(patch: SettingsPatch = {}): RuntimeSettings {
+    const values: Record<string, unknown> = { ...this.values, ...patch };
+    for (const key of Object.keys(values)) if (values[key] === undefined) delete values[key];
+    return parseSettings({ version: 1, values });
   }
 
   async apply(patch: SettingsPatch): Promise<void> {
     const update = this.pending.then(async () => {
       if (Object.keys(patch).length === 0) return;
-      const next = { ...this.values };
-      for (const [key, value] of Object.entries(patch)) {
-        if (key === "handoffTokenCap") {
-          if (value === undefined) delete next.handoffTokenCap;
-          else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1_024 && value <= 64_000) next.handoffTokenCap = value;
-          else throw new TypeError("Invalid handoff token cap.");
-        } else if (key === "enabled" || key === "disableCodexTools") {
-          if (value === undefined) delete next[key];
-          else if (typeof value === "boolean") next[key] = value;
-          else throw new TypeError("Invalid boolean setting.");
-        } else {
-          throw new TypeError(`Unsupported setting: ${key}.`);
-        }
-      }
+      const next = this.preview(patch);
       await writeSettings(join(this.dataDir, SETTINGS_FILE), next);
       this.values = next;
     });

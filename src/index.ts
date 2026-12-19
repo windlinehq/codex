@@ -12,6 +12,7 @@ import {
 import { InferencePluginError } from "./errors.js";
 import { WindlineCodex } from "./codex.js";
 import { runCodexCli } from "./cli.js";
+import { groups, toolLabels } from "./native.js";
 import { RuntimeSettingsStore } from "./settings-store.js";
 
 const inferenceEditableFields = {
@@ -120,21 +121,27 @@ function settingsItems(): SettingsItem[] {
     { kind: "input", id: "handoffTokenCap", label: "Handoff history token cap", description: "Maximum history tokens included in new runs. Clearing restores the startup config or the 16,000-token default.", type: "number", mode: "configured", min: 1_024, max: 64_000, step: 1, unit: "tokens", value: values.handoffTokenCap, default: values.handoffTokenCapDefault },
     { kind: "input", id: "enabled", label: "Accept new inference runs", description: "Disabling rejects new inference calls. Active runs and model discovery continue.", type: "boolean", mode: "live", value: values.enabled, default: true },
     { kind: "input", id: "disableCodexTools", label: "Disable Codex Tools", description: values.catalogError ?? "Use only Windline tools for new requests. Requires Codex CLI 0.178.0 and limits model selection to bundled models.", type: "boolean", mode: "live", value: values.disableCodexTools, default: values.disableCodexToolsDefault },
-  ] }];
+    { kind: "input", id: "interactionTimeoutMs", label: "App-server request timeout", type: "duration", mode: "configured",
+      minMs: 100, maxMs: 600000, value: values.interactionTimeoutMs, default: values.interactionTimeoutDefault },
+    { kind: "input", id: "sessionCacheTtlDays", label: "Session cache lifetime", type: "number", mode: "configured",
+      min: 1, max: 365, step: 1, unit: "days", value: values.sessionCacheTtlDays, default: values.sessionCacheTtlDefault },
+  ] }, {
+    kind: "group", id: "nativeTools", label: "Native tools",
+    items: groups.map(group => {
+      const allowed = values.allowNativeTools && !values.configuredDisabledGroups.has(group);
+      const reason = !allowed ? "Disabled by startup configuration."
+        : values.disableCodexTools ? "Turn off Disable Codex Tools to use individual switches." : undefined;
+      return {
+        kind: "input", id: `native.${group}`, label: toolLabels[group], mode: "configured", type: "boolean",
+        value: allowed && !values.disabledGroups.has(group), default: allowed,
+        ...(reason ? { disabled: true, disabledReason: reason } : {}),
+      };
+    }),
+  }];
 }
 
-function validateSettings(patch: SettingsPatch) {
-  const issues = [];
-  for (const [id, value] of Object.entries(patch)) {
-    if (id === "handoffTokenCap" && value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1_024 || value > 64_000)) {
-      issues.push({ inputId: id, message: "Use an integer from 1,024 to 64,000 tokens." });
-    } else if ((id === "enabled" || id === "disableCodexTools") && value !== undefined && typeof value !== "boolean") {
-      issues.push({ inputId: id, message: "Choose true or false." });
-    } else if (id !== "handoffTokenCap" && id !== "enabled" && id !== "disableCodexTools") {
-      issues.push({ inputId: id, message: "This setting is not supported." });
-    }
-  }
-  return issues;
+function needsServer(patch: SettingsPatch) {
+  return Object.keys(patch).some(key => key !== "enabled" && key !== "handoffTokenCap");
 }
 
 export default {
@@ -143,32 +150,27 @@ export default {
   eventSchemas,
   async init(context: PluginContext): Promise<void> {
     const store = await RuntimeSettingsStore.open(context.dataDir);
-    const { disableCodexTools, ...runtimeSettings } = store.patch();
-    const opened = await WindlineCodex.open(context, disableCodexTools);
-    opened.applySettings(runtimeSettings);
-    codex = opened;
+    codex = await WindlineCodex.open(context, store.preview());
     let prepared: WindlineCodex | undefined;
     settings = createSettingsProvider(context, {
       title: "Codex",
       items: settingsItems,
       validate: async patch => {
-        const issues = validateSettings(patch);
-        if (!issues.length && Object.hasOwn(patch, "disableCodexTools")) {
-          const disabled = patch.disableCodexTools ?? codex!.settingsValues().disableCodexToolsDefault;
-          try {
-            prepared = await codex!.prepareToolMode(disabled === true);
-          } catch (error) {
-            issues.push({ inputId: "disableCodexTools", message: error instanceof InferencePluginError ? error.message : "Could not prepare Codex tools." });
-          }
+        if (!needsServer(patch)) return [];
+        prepared = undefined;
+        try {
+          prepared = await codex!.prepareSettings(store.preview(patch));
+          return [];
+        } catch (error) {
+          return [{ inputId: Object.keys(patch)[0]!, message: error instanceof InferencePluginError ? error.message : "Could not prepare Codex settings." }];
         }
-        return issues;
       },
       commit: async patch => {
         // The SDK serializes validation and commit. Servers start lazily, so
         // an abandoned or rejected change never starts a second process.
-        if (!Object.hasOwn(patch, "disableCodexTools")) {
+        if (!needsServer(patch)) {
           await store.apply(patch);
-          codex!.applySettings(patch);
+          codex!.applyRunDefaults(store.preview());
           return;
         }
         const previous = codex!;
