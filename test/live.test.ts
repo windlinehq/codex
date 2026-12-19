@@ -270,7 +270,9 @@ liveTest("drives the plugin through the installed app-server and local Responses
     };
     const toolCalls: Array<Record<string, unknown>> = [];
     const firstInput = entry("live-user-1", 1, "user", [{ type: "text", text: "Look up windline." }]);
+    const moved = await mkdtemp(join(root, "moved-"));
     const firstRun = await harness.call("run", {
+      workspaceDir: root,
       allowNativeTools: true,
       runId: "live-run-1",
       model: modelId,
@@ -292,6 +294,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
     const secondInput = entry("live-user-2", 3, "user", [{ type: "text", text: "Continue." }]);
     const secondRun = await harness.call("run", {
       allowNativeTools: true,
+      workspaceDir: moved,
       runId: "live-run-2",
       model: modelId,
       handoff: handoff("live-session", [firstInput, firstAssistant, secondInput], "live-user-2", { tools: [specification] }),
@@ -331,7 +334,10 @@ liveTest("drives the plugin through the installed app-server and local Responses
     expect(clientMessages.some((message) => message.method === "initialize")).toBe(true);
     expect(clientMessages.some((message) => message.method === "model/list")).toBe(true);
     expect(clientMessages.filter((message) => message.method === "thread/start")).toHaveLength(2);
-    expect(clientMessages.filter((message) => message.method === "thread/resume")).toHaveLength(1);
+    const resumes = clientMessages.filter(message => message.method === "thread/resume");
+    expect(resumes).toHaveLength(1);
+    expect(resumes[0]?.params).toMatchObject({ cwd: moved });
+    expect(clientMessages.filter(message => message.method === "turn/start")[1]?.params).toMatchObject({ cwd: moved });
     expect(clientMessages.filter((message) => message.method === "thread/inject_items")).toHaveLength(0);
     expect(clientMessages.filter((message) => message.method === "turn/start")).toHaveLength(3);
 

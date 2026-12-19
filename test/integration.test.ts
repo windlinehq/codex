@@ -634,11 +634,13 @@ describe("windline-codex app-server integration", () => {
     await harness.call("run", runRequest({
       runId: "run-user-1",
       messages: undefined,
+      workspaceDir: "/original",
       handoff: handoff("session-cache", [first], "user-1"),
     }));
     await harness.call("run", runRequest({
       runId: "run-user-2",
       messages: undefined,
+      workspaceDir: "/moved",
       handoff: handoff("session-cache", [first, assistant, second], "user-2", {
         previous: {
           provider: "windline-codex",
@@ -656,6 +658,8 @@ describe("windline-codex app-server integration", () => {
     expect(requests.filter((message) => message.method === "thread/resume")).toHaveLength(1);
     expect(requests.filter((message) => message.method === "thread/inject_items")).toHaveLength(0);
 
+    expect(requests.find(message => message.method === "thread/resume")?.params).toMatchObject({ cwd: "/moved" });
+    expect(requests.filter(message => message.method === "turn/start").at(-1)?.params).toMatchObject({ cwd: "/moved" });
     const edited = { ...first, hash: "changed-hash" };
     const third = entry("user-3", 4, "user", [{ type: "text", text: "third" }]);
     await harness.call("run", runRequest({

@@ -181,6 +181,8 @@ bun test
 bun run typecheck
 ```
 
+When a session moves, the adapter passes the new working directory to both `thread/resume` and `turn/start`. A compatible thread keeps its native ID. Incompatible prompts, tool sets or history trigger a fresh thread with imported history.
+
 The combined CLI test runs `plugin codex models`, Agent project/session creation, `session send`, and piped `session resume` in separate Core processes. It checks that Codex resumes the same thread for turn two and uses the read-only sandbox. The integration tests use the sibling `windline-agent`, this plugin, and the committed fake Codex app-server; they do not need Codex login or make paid calls. The optional `test/live.test.ts` case uses a local mock Responses API to check the default model's `additional_tools` exposure, the standard Responses tool roundtrip, and absence of Authorization headers or `skills_instructions` in requests. It makes no real API calls.
 
 ## Limitations
