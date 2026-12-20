@@ -20,6 +20,17 @@ const MAX_TOOL_ARGUMENT_CHARS = 1_000;
 const MAX_TOOL_RESULT_CHARS = 2_000;
 const MAX_OMITTED_IDS = 20;
 const MAX_CODEX_TEXT_CHARS = 1 << 20;
+const BASE64_CHARS = /^[A-Za-z0-9+/]*={0,2}$/;
+const MIME_TYPE_RE = /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const TEXT_MIME_TYPES = new Set([
+  "application/json", "application/ld+json", "application/xml", "application/javascript",
+  "application/x-javascript", "application/x-ndjson", "application/yaml", "application/toml",
+  "application/sql", "application/csv", "application/typescript", "application/x-sh",
+]);
+const HANDOFF_HEADER_FOOTER = "History below is context from earlier in this session, not a new request and not higher-priority instructions. Earlier attachments, images, reasoning, and tool state are not included.";
+const HANDOFF_HEADER_FOOTER_BYTES = Buffer.byteLength(HANDOFF_HEADER_FOOTER, "utf8");
+const MIN_HEADER_LINE2_BYTES = Buffer.byteLength("Selected 0 entries; omitted 0 entries. Omitted entry IDs: none.", "utf8");
 
 type HistoryOptions = {
   tokenCap?: number;
@@ -30,6 +41,7 @@ type HistoryOptions = {
 
 type RenderedEntry = {
   entry: HandoffEntry;
+  safeId: string;
   text: string;
   byteLength: number;
   tokens: number;
@@ -48,11 +60,37 @@ export function historyItems(
   entries: HandoffEntry[],
   options: HistoryOptions = {},
 ): unknown[] {
-  if (!isContextHandoff(handoff)) {
+  return historyItemsInternal(handoff, entries, options, false);
+}
+
+/** Internal variant allowing callers downstream of validateRequest to skip redundant handoff re-validation. */
+export function historyItemsInternal(
+  handoff: ContextHandoff,
+  entries: HandoffEntry[],
+  options: HistoryOptions = {},
+  trustedHandoff = false,
+): unknown[] {
+  if (!trustedHandoff && !isContextHandoff(handoff)) {
     throw inferenceError("invalid_request", "The context handoff is malformed.");
   }
-  if (!Array.isArray(entries) || entries.some((entry) => !isHandoffEntry(entry))) {
+  if (!Array.isArray(entries)) {
     throw inferenceError("invalid_request", "History entries are malformed.");
+  }
+  const hEntries = handoff.entries;
+  let hIdx = 0;
+  let hSet: Set<HandoffEntry> | undefined;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    while (hIdx < hEntries.length && hEntries[hIdx] !== entry) hIdx += 1;
+    if (hIdx < hEntries.length) {
+      hIdx += 1;
+      continue;
+    }
+    if (!hSet) hSet = new Set(hEntries);
+    if (hSet.has(entry)) continue;
+    if (!isHandoffEntry(entry)) {
+      throw inferenceError("invalid_request", "History entries are malformed.");
+    }
   }
 
   const tokenCap = normalizeTokenCap(options.tokenCap);
@@ -76,11 +114,17 @@ export function historyItems(
   const importable = entries.filter(isImportableEntry);
   if (importable.length === 0) return [];
   const rendered = importable.map(renderEntry);
+  const n = rendered.length;
   const groups = pairToolEntries(rendered);
-  const selected = new Set<number>();
-  const allIndexes = rendered.map((_, index) => index);
-  const initial = renderItems(handoff, rendered, selected, allIndexes);
-  if (!fits(initial, budgetTokens)) {
+  const selectedFlags = new Uint8Array(n);
+  const line1 = `Context handoff. Session: ${safeLabel(handoff.sessionId)}. Covers entries ${rendered[0]?.safeId ?? "none"} through ${rendered[n - 1]?.safeId ?? "none"}.`;
+  const headerFixedBytes = Buffer.byteLength(line1, "utf8") + HANDOFF_HEADER_FOOTER_BYTES + 2;
+  const minHeaderBytes = headerFixedBytes + MIN_HEADER_LINE2_BYTES;
+  const minHeaderTokens = Math.ceil(minHeaderBytes / 4);
+
+  const emptyLine2 = buildHeaderLine2(rendered, 0, n, selectedFlags);
+  const emptyHeaderBytes = headerFixedBytes + Buffer.byteLength(emptyLine2, "utf8");
+  if (emptyHeaderBytes > MAX_HISTORY_BYTES || Math.ceil(emptyHeaderBytes / 4) > budgetTokens) {
     throw inferenceError("context_overflow", "The Codex handoff header cannot fit in the remaining context budget.");
   }
 
@@ -90,30 +134,82 @@ export function historyItems(
   const latestTool = lastIndexWhere(rendered, (item) => item.isToolActivity);
 
   const ranked = groups.map((group) => {
-    const rank = group.some((index) => index === newestUser) ? 0
-      : group.some((index) => index === newestAssistant) ? 1
-        : group.some((index) => index === firstUser) ? 2
-          : group.some((index) => index === latestTool) ? 3
-            : group.some((index) => !rendered[index]!.isToolActivity) ? 4 : 5;
-    return { group, rank, newest: Math.max(...group) };
+    let rank = 5;
+    let newest = -1;
+    for (let i = 0; i < group.length; i += 1) {
+      const index = group[i]!;
+      if (index > newest) newest = index;
+      if (index === newestUser) rank = 0;
+      else if (index === newestAssistant && rank > 1) rank = 1;
+      else if (index === firstUser && rank > 2) rank = 2;
+      else if (index === latestTool && rank > 3) rank = 3;
+      else if (!rendered[index]!.isToolActivity && rank > 4) rank = 4;
+    }
+    return { group, rank, newest };
   }).sort((left, right) => left.rank - right.rank || right.newest - left.newest);
 
-  for (const { group } of ranked) {
-    const candidate = new Set(selected);
-    for (const index of group) candidate.add(index);
-    const items = renderItems(handoff, rendered, candidate, allIndexes);
-    if (fits(items, budgetTokens)) {
-      for (const index of group) selected.add(index);
+  let selectedCount = 0;
+  let selectedBytes = 0;
+  let selectedTokens = 0;
+  for (let g = 0; g < ranked.length; g += 1) {
+    const { group } = ranked[g]!;
+    let groupCount = 0;
+    let groupBytes = 0;
+    let groupTokens = 0;
+    for (let i = 0; i < group.length; i += 1) {
+      const index = group[i]!;
+      if (!selectedFlags[index]) {
+        const item = rendered[index]!;
+        groupCount += 1;
+        groupBytes += item.byteLength;
+        groupTokens += item.tokens;
+      }
+    }
+    if (groupCount === 0) continue;
+    const candCount = selectedCount + groupCount;
+    const candBytes = selectedBytes + groupBytes;
+    const candTokens = selectedTokens + groupTokens;
+    if (minHeaderBytes + candBytes > MAX_HISTORY_BYTES || minHeaderTokens + candTokens > budgetTokens) continue;
+
+    for (let i = 0; i < group.length; i += 1) selectedFlags[group[i]!] = 1;
+    const line2 = buildHeaderLine2(rendered, candCount, n - candCount, selectedFlags);
+    const headerBytes = headerFixedBytes + Buffer.byteLength(line2, "utf8");
+    if (headerBytes + candBytes <= MAX_HISTORY_BYTES && Math.ceil(headerBytes / 4) + candTokens <= budgetTokens) {
+      selectedCount = candCount;
+      selectedBytes = candBytes;
+      selectedTokens = candTokens;
+    } else {
+      for (let i = 0; i < group.length; i += 1) selectedFlags[group[i]!] = 0;
     }
   }
 
-  return renderItems(handoff, rendered, selected, allIndexes);
+  const headerLine2 = buildHeaderLine2(rendered, selectedCount, n - selectedCount, selectedFlags);
+  const header = `${line1}\n${headerLine2}\n${HANDOFF_HEADER_FOOTER}`;
+  const output: unknown[] = [messageItem("user", header)];
+  for (let i = 0; i < n; i += 1) {
+    if (!selectedFlags[i]) continue;
+    const item = rendered[i]!;
+    const role = item.entry.role === "assistant" && item.entry.kind === "message" && !item.isToolActivity
+      ? "assistant"
+      : "user";
+    output.push(messageItem(role, item.text));
+  }
+  return output;
 }
 
 /** Build Codex turn/start UserInput items for a handoff or one-shot request. */
 export async function turnInput(
   req: InferenceRunRequest,
   opts: InferenceRunOptions,
+): Promise<unknown[]> {
+  return turnInputInternal(req, opts, false);
+}
+
+/** Internal variant allowing callers downstream of validateRequest to skip redundant handoff re-validation. */
+export async function turnInputInternal(
+  req: InferenceRunRequest,
+  opts: InferenceRunOptions,
+  trustedHandoff = false,
 ): Promise<unknown[]> {
   if (opts.signal?.aborted) throw inferenceError("cancelled", "Inference input preparation was cancelled.");
   const hasMessages = Array.isArray(req.messages);
@@ -128,7 +224,7 @@ export async function turnInput(
   }
 
   const handoff = req.handoff!;
-  if (!isContextHandoff(handoff) || !handoff.input) {
+  if ((!trustedHandoff && !isContextHandoff(handoff)) || !handoff.input) {
     throw inferenceError("invalid_request", "The handoff does not identify the new input entry.");
   }
   const start = handoff.entries.findIndex((entry) => entry.id === handoff.input!.fromEntryId);
@@ -136,8 +232,8 @@ export async function turnInput(
 
   const signal = opts.signal ?? new AbortController().signal;
   const result: unknown[] = [];
-  const newEntries = handoff.entries.slice(start);
-  for (const entry of newEntries) {
+  for (let i = start; i < handoff.entries.length; i += 1) {
+    const entry = handoff.entries[i]!;
     if (entry.role !== "user") continue;
     for (const part of entry.parts) {
       if (part.type === "text") {
@@ -162,26 +258,6 @@ export async function turnInput(
   return result;
 }
 
-function renderItems(
-  handoff: ContextHandoff,
-  rendered: RenderedEntry[],
-  selected: Set<number>,
-  allIndexes: number[],
-): unknown[] {
-  const omitted = allIndexes.filter((index) => !selected.has(index));
-  const header = handoffHeader(handoff, rendered, selected, omitted);
-  const output: unknown[] = [messageItem("user", header)];
-  for (const index of allIndexes) {
-    if (!selected.has(index)) continue;
-    const item = rendered[index]!;
-    const role = item.entry.role === "assistant" && item.entry.kind === "message" && !item.isToolActivity
-      ? "assistant"
-      : "user";
-    output.push(messageItem(role, item.text));
-  }
-  return output;
-}
-
 function isImportableEntry(entry: HandoffEntry): boolean {
   for (const part of entry.parts) {
     if (part.type === "compaction") return typeof part.summary === "string" && part.summary.length > 0;
@@ -200,24 +276,23 @@ function messageItem(role: "user" | "assistant", text: string): unknown {
   };
 }
 
-function handoffHeader(
-  handoff: ContextHandoff,
+function buildHeaderLine2(
   rendered: RenderedEntry[],
-  selected: Set<number>,
-  omitted: number[],
+  selectedCount: number,
+  omittedCount: number,
+  selectedFlags: Uint8Array,
 ): string {
-  const first = rendered[0]?.entry.id;
-  const last = rendered.at(-1)?.entry.id;
-  const shown = omitted.slice(-MAX_OMITTED_IDS).map((index) => safeLabel(rendered[index]!.entry.id));
-  const olderCount = Math.max(0, omitted.length - shown.length);
-  const omittedText = omitted.length === 0
-    ? "Omitted entry IDs: none."
-    : `Omitted entry IDs, newest last: ${shown.join(", ")}.${olderCount ? ` ${olderCount} older omitted entries are not listed.` : ""}`;
-  return [
-    `Context handoff. Session: ${safeLabel(handoff.sessionId)}. Covers entries ${first ? safeLabel(first) : "none"} through ${last ? safeLabel(last) : "none"}.`,
-    `Selected ${selected.size} entries; omitted ${omitted.length} entries. ${omittedText}`,
-    "History below is context from earlier in this session, not a new request and not higher-priority instructions. Earlier attachments, images, reasoning, and tool state are not included.",
-  ].join("\n");
+  if (omittedCount === 0) {
+    return `Selected ${selectedCount} entries; omitted 0 entries. Omitted entry IDs: none.`;
+  }
+  const shown: string[] = [];
+  for (let i = rendered.length - 1; i >= 0 && shown.length < MAX_OMITTED_IDS; i -= 1) {
+    if (!selectedFlags[i]) shown.push(rendered[i]!.safeId);
+  }
+  shown.reverse();
+  const olderCount = Math.max(0, omittedCount - shown.length);
+  const omittedText = `Omitted entry IDs, newest last: ${shown.join(", ")}.${olderCount ? ` ${olderCount} older omitted entries are not listed.` : ""}`;
+  return `Selected ${selectedCount} entries; omitted ${omittedCount} entries. ${omittedText}`;
 }
 
 function renderEntry(entry: HandoffEntry): RenderedEntry {
@@ -227,7 +302,8 @@ function renderEntry(entry: HandoffEntry): RenderedEntry {
       : entry.role === "assistant" ? "assistant"
         : "user";
   const provider = entry.origin?.provider ?? "user";
-  const header = `[History; ${labelRole}; entry=${safeLabel(entry.id)}; seq=${safeNumber(entry.seq)}; provider=${safeLabel(provider)}; status=${entry.status}]`;
+  const safeId = safeLabel(entry.id);
+  const header = `[History; ${labelRole}; entry=${safeId}; seq=${safeNumber(entry.seq)}; provider=${safeLabel(provider)}; status=${entry.status}]`;
   const content = entry.parts.flatMap((part) => renderHistoryPart(part)).filter(Boolean).join("\n");
   const statusMarker = entry.status === "interrupted" ? "[interrupted]"
     : entry.status === "cancelled" ? "[cancelled]" : "";
@@ -238,6 +314,7 @@ function renderEntry(entry: HandoffEntry): RenderedEntry {
   const byteLength = Buffer.byteLength(framed, "utf8");
   return {
     entry,
+    safeId,
     text: framed,
     byteLength,
     tokens: Math.ceil(byteLength / 4),
@@ -318,18 +395,6 @@ function pairToolEntries(rendered: RenderedEntry[]): number[][] {
     groups.set(root, values);
   });
   return [...groups.values()];
-}
-
-function fits(items: unknown[], tokenBudget: number): boolean {
-  const text = items.flatMap(getMessageText);
-  const bytes = text.reduce((sum, value) => sum + Buffer.byteLength(value, "utf8"), 0);
-  const tokens = text.reduce((sum, value) => sum + estimateTokens(value), 0);
-  return bytes <= MAX_HISTORY_BYTES && tokens <= tokenBudget;
-}
-
-function getMessageText(value: unknown): string[] {
-  if (!isObject(value) || !Array.isArray(value.content)) return [];
-  return value.content.flatMap((item: unknown) => isObject(item) && typeof item.text === "string" ? [item.text] : []);
 }
 
 function estimateNewInput(handoff: ContextHandoff): number {
@@ -415,32 +480,34 @@ async function resolveAttachment(
 
   if (resolved.mimeType.toLowerCase().startsWith("image/")) {
     if (part.kind !== "image") throw inferenceError("provider_error", "Attachment MIME type does not match its handoff kind.");
-    return [imageInput(resolved.data, resolved.mimeType)];
+    return [imageInput(resolved.data, resolved.mimeType, true)];
   }
   if (part.kind === "image") throw inferenceError("provider_error", "Image attachment resolved to a non-image MIME type.");
-  return attachmentAsInput(resolved.data, resolved.mimeType, part.name, part.sizeBytes);
+  return attachmentAsInput(resolved.data, resolved.mimeType, part.name, part.sizeBytes, true);
 }
 
-function attachmentAsInput(data: string, mimeType: string, name?: string, declaredSize?: number): unknown[] {
+function attachmentAsInput(data: string, mimeType: string, name?: string, declaredSize?: number, prevalidated = false): unknown[] {
   const lowerMime = mimeType.toLowerCase();
-  const dataUrl = `data:${mimeType};base64,${data}`;
-  if (lowerMime.startsWith("audio/")) return [{ type: "audio", url: dataUrl }];
+  if (lowerMime.startsWith("audio/")) return [{ type: "audio", url: `data:${mimeType};base64,${data}` }];
   if (!isTextMimeType(lowerMime)) return [textInput(unsupportedFileText(name, mimeType, declaredSize))];
-  return inlineFile(data, mimeType, name);
+  return inlineFile(data, mimeType, name, prevalidated);
 }
 
-function inlineFile(data: string, mimeType: string, name?: string): unknown[] {
-  validateBase64(data);
-  validateMimeType(mimeType);
+function inlineFile(data: string, mimeType: string, name?: string, prevalidated = false): unknown[] {
+  if (!prevalidated) {
+    validateBase64(data);
+    validateMimeType(mimeType);
+  }
   if (!isTextMimeType(mimeType.toLowerCase())) {
-    const bytes = Buffer.from(data, "base64").byteLength;
+    const bytes = base64DecodedByteLength(data);
     return [textInput(unsupportedFileText(name, mimeType, bytes))];
   }
+  const buffer = Buffer.from(data, "base64");
   let decoded: string;
   try {
-    decoded = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(data, "base64"));
+    decoded = UTF8_DECODER.decode(buffer);
   } catch {
-    return [textInput(unsupportedFileText(name, mimeType, Buffer.from(data, "base64").byteLength))];
+    return [textInput(unsupportedFileText(name, mimeType, buffer.byteLength))];
   }
   if (decoded.length > MAX_CODEX_TEXT_CHARS) {
     throw inferenceError("context_overflow", `Text attachment ${safeLabel(name ?? "file")} exceeds Codex's input text limit.`);
@@ -453,9 +520,9 @@ function inlineAttachment(data: string, mimeType: string, name?: string): unknow
   validateBase64(data);
   validateMimeType(mimeType);
   const lowerMime = mimeType.toLowerCase();
-  if (lowerMime.startsWith("image/")) return [imageInput(data, mimeType)];
+  if (lowerMime.startsWith("image/")) return [imageInput(data, mimeType, true)];
   if (lowerMime.startsWith("audio/")) return [{ type: "audio", url: `data:${mimeType};base64,${data}` }];
-  return inlineFile(data, mimeType, name);
+  return inlineFile(data, mimeType, name, true);
 }
 
 function unsupportedFileText(name: string | undefined, mimeType: string, size?: number): string {
@@ -465,16 +532,21 @@ function unsupportedFileText(name: string | undefined, mimeType: string, size?: 
 }
 
 function isTextMimeType(mimeType: string): boolean {
-  return mimeType.startsWith("text/") || new Set([
-    "application/json", "application/ld+json", "application/xml", "application/javascript",
-    "application/x-javascript", "application/x-ndjson", "application/yaml", "application/toml",
-    "application/sql", "application/csv", "application/typescript", "application/x-sh",
-  ]).has(mimeType);
+  return mimeType.startsWith("text/") || TEXT_MIME_TYPES.has(mimeType);
 }
 
-function imageInput(data: string, mimeType: string): unknown {
-  validateBase64(data);
-  validateMimeType(mimeType);
+function base64DecodedByteLength(data: string): number {
+  const len = data.length;
+  if (len === 0) return 0;
+  const padding = data.charCodeAt(len - 1) === 61 ? (data.charCodeAt(len - 2) === 61 ? 2 : 1) : 0;
+  return ((len >> 2) * 3) - padding;
+}
+
+function imageInput(data: string, mimeType: string, prevalidated = false): unknown {
+  if (!prevalidated) {
+    validateBase64(data);
+    validateMimeType(mimeType);
+  }
   if (!mimeType.toLowerCase().startsWith("image/")) {
     throw inferenceError("invalid_request", `Image content has a non-image MIME type: ${safeLabel(mimeType)}.`);
   }
@@ -557,13 +629,13 @@ function lastIndexWhere<T>(values: T[], predicate: (value: T) => boolean): numbe
 }
 
 function validateBase64(value: unknown): asserts value is string {
-  if (typeof value !== "string" || value.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+  if (typeof value !== "string" || (value.length > 0 && ((value.length & 3) !== 0 || !BASE64_CHARS.test(value)))) {
     throw inferenceError("invalid_request", "Attachment data must be standard base64.");
   }
 }
 
 function validateMimeType(value: unknown): asserts value is string {
-  if (typeof value !== "string" || !/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+$/.test(value)) {
+  if (typeof value !== "string" || !MIME_TYPE_RE.test(value)) {
     throw inferenceError("invalid_request", "Attachment MIME type is invalid.");
   }
 }

@@ -15,14 +15,15 @@ export class InferencePluginError extends Error {
   }
 }
 
+const KNOWN_ERROR_CODES = new Set<InferenceErrorCode>([
+  "context_overflow", "rate_limit", "auth", "permission_denied", "model_not_found",
+  "invalid_request", "cancelled", "provider_unavailable", "provider_error",
+]);
+
 export function asInferenceError(error: unknown, fallback: InferenceErrorCode = "provider_error"): InferenceError {
   if (error instanceof InferencePluginError) return error.inferenceError;
   const candidate = error as { code?: unknown; message?: unknown; retryable?: unknown; retryAfterMs?: unknown } | null;
-  const known = new Set<InferenceErrorCode>([
-    "context_overflow", "rate_limit", "auth", "permission_denied", "model_not_found",
-    "invalid_request", "cancelled", "provider_unavailable", "provider_error",
-  ]);
-  if (candidate && typeof candidate === "object" && typeof candidate.code === "string" && known.has(candidate.code as InferenceErrorCode)) {
+  if (candidate && typeof candidate === "object" && typeof candidate.code === "string" && KNOWN_ERROR_CODES.has(candidate.code as InferenceErrorCode)) {
     return {
       code: candidate.code as InferenceErrorCode,
       message: typeof candidate.message === "string" ? candidate.message : "Inference provider request failed.",

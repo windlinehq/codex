@@ -122,47 +122,155 @@ export class SessionCache {
   }
 }
 
+type EvaluatedHistory =
+  | { valid: false }
+  | {
+      valid: true;
+      seenMap: Map<string, { index: number; hash: string }>;
+      servedSet: Set<string>;
+      inputIndex: number;
+    };
+
+function evaluateRecordHistory(
+  record: SessionRecord,
+  handoff: ContextHandoff,
+  trustedHandoff: boolean,
+): EvaluatedHistory {
+  try {
+    if (!isRecordShape(record) || (!trustedHandoff && !isHandoffShape(handoff))) return { valid: false };
+    const entries = handoff.entries;
+    const positions = new Map<string, { index: number; hash: string }>();
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (positions.has(entry.id)) return { valid: false };
+      positions.set(entry.id, { index, hash: entry.hash });
+    }
+
+    const inputId = handoff.input?.fromEntryId;
+    const inputIndex = inputId !== undefined ? (positions.get(inputId)?.index ?? -1) : entries.length;
+    if (inputId !== undefined && inputIndex < 0) return { valid: false };
+
+    const seenMap = new Map<string, { index: number; hash: string }>();
+    for (let i = 0; i < record.seen.length; i += 1) {
+      const seen = record.seen[i]!;
+      if (seenMap.has(seen.id)) return { valid: false };
+      seenMap.set(seen.id, { index: i, hash: seen.hash });
+    }
+
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      for (const part of entry.parts) {
+        if (part.type !== "compaction") continue;
+        // A plugin or foreign harness compaction is safe to resume only when this
+        // exact entry was already imported into the cached native thread.
+        const seen = seenMap.get(entry.id);
+        const isSeen = seen !== undefined && seen.hash === entry.hash;
+        if (!isSeen && (index !== 0 || !matchingOwnCompaction(record, entry))) return { valid: false };
+      }
+    }
+
+    let compactionBoundaryIndex = -1;
+    const leading = entries[0];
+    if (leading && matchingOwnCompaction(record, leading)) {
+      for (const part of leading.parts) {
+        if (part.type !== "compaction") continue;
+        const boundary = seenMap.get(part.coversThroughMessageId);
+        if (boundary !== undefined && boundary.index > compactionBoundaryIndex) {
+          compactionBoundaryIndex = boundary.index;
+        }
+      }
+    }
+
+    let previousIndex = -1;
+    for (let i = 0; i < record.seen.length; i += 1) {
+      const seen = record.seen[i]!;
+      const current = positions.get(seen.id);
+      if (!current) {
+        if (i <= compactionBoundaryIndex) continue;
+        return { valid: false };
+      }
+      if (current.hash !== seen.hash || current.index <= previousIndex) return { valid: false };
+      previousIndex = current.index;
+    }
+
+    const servedSet = new Set(record.served);
+    for (let index = 0; index < entries.length && index < previousIndex; index += 1) {
+      const entry = entries[index]!;
+      if (seenMap.has(entry.id) || wasServedByCodexSet(servedSet, entry) || matchingOwnCompaction(record, entry)) continue;
+      return { valid: false };
+    }
+    return { valid: true, seenMap, servedSet, inputIndex };
+  } catch {
+    return { valid: false };
+  }
+}
+
+export type ResumePlan = {
+  canResume: boolean;
+  missed: HandoffEntry[];
+  allPrior: HandoffEntry[];
+  seenMap?: Map<string, { index: number; hash: string }>;
+  servedSet?: Set<string>;
+};
+
+/** Single-pass internal planner used by executeRun and compactSession. */
+export function planResume(
+  record: SessionRecord | undefined,
+  handoff: ContextHandoff,
+  compatibility: string | readonly string[],
+  trustedHandoff = false,
+): ResumePlan {
+  if (!trustedHandoff && !isHandoffShape(handoff)) {
+    return { canResume: false, missed: [], allPrior: [] };
+  }
+  const compatMatches = record !== undefined && (
+    typeof compatibility === "string"
+      ? record.compatibility === compatibility
+      : compatibility.includes(record.compatibility)
+  );
+  if (record && compatMatches) {
+    const evaluated = evaluateRecordHistory(record, handoff, true);
+    if (evaluated.valid) {
+      const missed: HandoffEntry[] = [];
+      const allPrior: HandoffEntry[] = [];
+      for (let i = 0; i < evaluated.inputIndex; i += 1) {
+        const entry = handoff.entries[i]!;
+        if (!isImportableEntry(entry)) continue;
+        allPrior.push(entry);
+        if (
+          !evaluated.seenMap.has(entry.id) &&
+          !wasServedByCodexSet(evaluated.servedSet, entry) &&
+          !matchingOwnCompaction(record, entry)
+        ) {
+          missed.push(entry);
+        }
+      }
+      return {
+        canResume: true,
+        missed,
+        allPrior,
+        seenMap: evaluated.seenMap,
+        servedSet: evaluated.servedSet,
+      };
+    }
+  }
+  const prior = entriesBeforeInput(handoff);
+  const allPrior: HandoffEntry[] = [];
+  for (let i = 0; i < prior.length; i += 1) {
+    const entry = prior[i]!;
+    if (isImportableEntry(entry)) allPrior.push(entry);
+  }
+  return { canResume: false, missed: allPrior, allPrior };
+}
+
 /** Return true when the cached native thread still represents this handoff. */
 export function canResume(
   record: SessionRecord,
   handoff: ContextHandoff,
   compatibility: string,
 ): boolean {
-  try {
-    if (!isRecordShape(record) || record.compatibility !== compatibility || !isHandoffShape(handoff)) return false;
-    if (!validInputBoundary(handoff) || !compactionsCompatibleWithRecord(record, handoff.entries)) return false;
-
-    const positions = new Map<string, { index: number; hash: string }>();
-    for (let index = 0; index < handoff.entries.length; index += 1) {
-      const entry = handoff.entries[index]!;
-      if (positions.has(entry.id)) return false;
-      positions.set(entry.id, { index, hash: entry.hash });
-    }
-
-    let previousIndex = -1;
-    const seenIds = new Set<string>();
-    for (const seen of record.seen) {
-      if (seenIds.has(seen.id)) return false;
-      seenIds.add(seen.id);
-      const current = positions.get(seen.id);
-      if (!current) {
-        if (wasCoveredByOwnCompaction(record, handoff.entries, seen.id)) continue;
-        return false;
-      }
-      if (current.hash !== seen.hash || current.index <= previousIndex) return false;
-      previousIndex = current.index;
-    }
-
-    const lastSeenIndex = previousIndex;
-    for (let index = 0; index < handoff.entries.length && index < lastSeenIndex; index += 1) {
-      const entry = handoff.entries[index]!;
-      if (seenIds.has(entry.id) || wasServedByCodex(record, entry) || matchingOwnCompaction(record, entry)) continue;
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+  if (!record || typeof record !== "object" || record.compatibility !== compatibility) return false;
+  return evaluateRecordHistory(record, handoff, false).valid;
 }
 
 /**
@@ -176,16 +284,19 @@ export function missedHistory(
 ): HandoffEntry[] {
   if (!isHandoffShape(handoff)) return [];
   const prior = entriesBeforeInput(handoff);
-  const readable = prior.filter(isImportableEntry);
-  if (!record || !isRecordShape(record) || !compactionsCompatibleWithRecord(record, handoff.entries) ||
-      hasHistoryDiverged(record, handoff.entries)) {
-    return readable;
+  const readable: HandoffEntry[] = [];
+  for (let i = 0; i < prior.length; i += 1) {
+    const entry = prior[i]!;
+    if (isImportableEntry(entry)) readable.push(entry);
   }
-
-  const seen = new Set(record.seen.map((entry) => entry.id));
-  const ownCompactions = new Set(handoff.entries.filter((entry) => matchingOwnCompaction(record, entry))
-    .map((entry) => entry.id));
-  return readable.filter((entry) => !seen.has(entry.id) && !ownCompactions.has(entry.id) && !wasServedByCodex(record, entry));
+  if (!record) return readable;
+  const evaluated = evaluateRecordHistory(record, handoff, true);
+  if (!evaluated.valid) return readable;
+  return readable.filter((entry) =>
+    !evaluated.seenMap.has(entry.id) &&
+    !wasServedByCodexSet(evaluated.servedSet, entry) &&
+    !matchingOwnCompaction(record, entry),
+  );
 }
 
 function entriesBeforeInput(handoff: ContextHandoff): HandoffEntry[] {
@@ -195,54 +306,9 @@ function entriesBeforeInput(handoff: ContextHandoff): HandoffEntry[] {
   return boundary < 0 ? [] : handoff.entries.slice(0, boundary);
 }
 
-function validInputBoundary(handoff: ContextHandoff): boolean {
-  return !handoff.input || handoff.entries.some((entry) => entry.id === handoff.input!.fromEntryId);
-}
-
-function hasHistoryDiverged(record: SessionRecord, entries: HandoffEntry[]): boolean {
-  const positions = new Map<string, { index: number; hash: string }>();
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    if (positions.has(entry.id)) return true;
-    positions.set(entry.id, { index, hash: entry.hash });
-  }
-  let last = -1;
-  const seenIds = new Set<string>();
-  for (const seen of record.seen) {
-    if (seenIds.has(seen.id)) return true;
-    seenIds.add(seen.id);
-    const position = positions.get(seen.id);
-    if (!position) {
-      if (wasCoveredByOwnCompaction(record, entries, seen.id)) continue;
-      return true;
-    }
-    if (position.hash !== seen.hash || position.index <= last) return true;
-    last = position.index;
-  }
-  for (let index = 0; index < last; index += 1) {
-    const entry = entries[index]!;
-    if (!seenIds.has(entry.id) && !wasServedByCodex(record, entry) && !matchingOwnCompaction(record, entry)) return true;
-  }
-  return false;
-}
-
-function wasServedByCodex(record: SessionRecord, entry: HandoffEntry): boolean {
+function wasServedByCodexSet(servedSet: ReadonlySet<string>, entry: HandoffEntry): boolean {
   return entry.origin?.provider === CODEX_PROVIDER && typeof entry.origin.runId === "string" &&
-    record.served.includes(entry.origin.runId);
-}
-
-function compactionsCompatibleWithRecord(record: SessionRecord, entries: HandoffEntry[]): boolean {
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    for (const part of entry.parts) {
-      if (part.type !== "compaction") continue;
-      // A plugin or foreign harness compaction is safe to resume only when this
-      // exact entry was already imported into the cached native thread.
-      const seen = record.seen.some((item) => item.id === entry.id && item.hash === entry.hash);
-      if (!seen && (index !== 0 || !matchingOwnCompaction(record, entry))) return false;
-    }
-  }
-  return true;
+    servedSet.has(entry.origin.runId);
 }
 
 function matchingOwnCompaction(record: SessionRecord, entry: HandoffEntry): boolean {
@@ -250,18 +316,6 @@ function matchingOwnCompaction(record: SessionRecord, entry: HandoffEntry): bool
     part.provider === CODEX_PROVIDER && record.compactions.some((report) => report.owner === "harness" &&
       report.provider === CODEX_PROVIDER && report.coversThroughMessageId === part.coversThroughMessageId &&
       (report.summary ?? null) === (part.summary ?? null)));
-}
-
-function wasCoveredByOwnCompaction(record: SessionRecord, entries: HandoffEntry[], seenId: string): boolean {
-  const seenIndex = record.seen.findIndex((entry) => entry.id === seenId);
-  if (seenIndex < 0) return false;
-  const leading = entries[0];
-  if (!leading || !matchingOwnCompaction(record, leading)) return false;
-  return leading.parts.some((part) => {
-    if (part.type !== "compaction") return false;
-    const boundaryIndex = record.seen.findIndex((seen) => seen.id === part.coversThroughMessageId);
-    return boundaryIndex >= 0 && seenIndex <= boundaryIndex;
-  });
 }
 
 function isImportableEntry(entry: HandoffEntry): boolean {

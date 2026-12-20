@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdtemp, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { InferencePluginError } from "./errors.js";
 
@@ -11,9 +11,59 @@ const execute = promisify(execFile);
 // Only advertise a disabled registry on builds covered by the offline wire test.
 const testedVersion = "codex-cli 0.178.0";
 
+const CATALOG_CACHE_MAX = 32;
+const catalogCache = new Map<string, { path: string; models: Set<string> }>();
+
+async function binaryCacheKey(binary: string, codexHome: string): Promise<string | undefined> {
+  let candidate: string | undefined;
+  if (binary.includes("/") || binary.includes("\\")) {
+    candidate = binary;
+  } else {
+    const pathEnv = process.env.PATH ?? "";
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue;
+      const full = join(dir, binary);
+      try {
+        const st = await stat(full);
+        if (st.isFile()) {
+          candidate = full;
+          break;
+        }
+      } catch {
+        // Keep searching PATH.
+      }
+    }
+  }
+  if (!candidate) return undefined;
+  try {
+    const resolved = await realpath(candidate);
+    const st = await stat(resolved);
+    if (!st.isFile()) return undefined;
+    return `${codexHome}\u0000${resolved}\u0000${st.mtimeMs}\u0000${st.size}`;
+  } catch {
+    return undefined;
+  }
+}
+
+async function isNonEmptyRegularFile(path: string): Promise<boolean> {
+  try {
+    const st = await lstat(path);
+    return st.isFile() && !st.isSymbolicLink() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function prepareToolFreeCatalog(binary: string, codexHome: string, scratch: string) {
-  const home = await mkdtemp(join(scratch, "catalog-"));
   const path = join(codexHome, "windline-models.json");
+  const cacheKey = await binaryCacheKey(binary, codexHome);
+  if (cacheKey) {
+    const cached = catalogCache.get(cacheKey);
+    if (cached && cached.path === path && await isNonEmptyRegularFile(path)) {
+      return { path: cached.path, models: new Set(cached.models) };
+    }
+  }
+  const home = await mkdtemp(join(scratch, "catalog-"));
   const temporary = path + "." + randomUUID();
   try {
     const options = {
@@ -41,6 +91,13 @@ export async function prepareToolFreeCatalog(binary: string, codexHome: string, 
     }
     await writeFile(temporary, JSON.stringify(catalog), { flag: "wx", mode: 0o600 });
     await rename(temporary, path);
+    if (cacheKey) {
+      if (catalogCache.size >= CATALOG_CACHE_MAX && !catalogCache.has(cacheKey)) {
+        const oldest = catalogCache.keys().next().value;
+        if (oldest !== undefined) catalogCache.delete(oldest);
+      }
+      catalogCache.set(cacheKey, { path, models: new Set(models) });
+    }
     return { path, models };
   } catch (error) {
     if (error instanceof InferencePluginError) throw error;

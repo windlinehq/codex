@@ -79,18 +79,24 @@ async function withCodex<T>(operation: (runtime: WindlineCodex) => Promise<T>): 
   }
 }
 
+const scopeDescriptors = new Map<string, PropertyDescriptor>(
+  methodNames.map((method) => [
+    method,
+    {
+      configurable: true,
+      enumerable: true,
+      value: (...args: unknown[]) => withCodex(async (runtime) => {
+        const implementation = runtime.scope()[method] as (...values: unknown[]) => unknown;
+        return implementation(...args);
+      }),
+    },
+  ]),
+);
+
 const inferenceScope = new Proxy(Object.create(null) as InferenceScopeProvider, {
   ownKeys: () => [...methodNames],
   getOwnPropertyDescriptor(_target, property) {
-    if (typeof property !== "string" || !methodNames.includes(property as typeof methodNames[number])) return undefined;
-    return {
-      configurable: true,
-      enumerable: true,
-      value: (...args: unknown[]) => withCodex(async runtime => {
-        const implementation = runtime.scope()[property as keyof InferenceScopeProvider] as (...values: unknown[]) => unknown;
-        return implementation(...args);
-      }),
-    };
+    return typeof property === "string" ? scopeDescriptors.get(property) : undefined;
   },
 });
 

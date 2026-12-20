@@ -1,7 +1,7 @@
 import { NativeLogin } from "./native-login.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, lstat, mkdir, open } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import Ajv2020 from "ajv/dist/2020.js";
 import type {
@@ -28,8 +28,8 @@ import type {
 } from "@windline/sdk";
 import type { PluginContext } from "@windline/sdk";
 import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
-import { SessionCache, canResume, missedHistory, type SessionRecord } from "./session.js";
-import { historyItems, turnInput } from "./handoff.js";
+import { SessionCache, planResume, type SessionRecord } from "./session.js";
+import { historyItemsInternal, turnInputInternal } from "./handoff.js";
 import { asInferenceError, InferencePluginError } from "./errors.js";
 import { prepareToolFreeCatalog } from "./catalog.js";
 import { CodexAppServer, type RpcMessage } from "./rpc.js";
@@ -49,6 +49,19 @@ const TURN_TIMEOUT = 10 * 60_000;
 const LOGIN_TIMEOUT = 10 * 60_000;
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const toolNamePattern = /^[a-zA-Z0-9_-]+$/;
+const NATIVE_TOOL_TYPES = new Set([
+  "commandExecution", "fileChange", "webSearch", "imageView",
+  "imageGeneration", "mcpToolCall", "plan", "collabAgentToolCall", "sleep",
+]);
+const VALIDATOR_CACHE_MAX = 256;
+const sharedAjv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
+const validatorCache = new Map<string, (value: unknown) => boolean>();
+
+type RequestValidation = {
+  outputValidator?: (value: unknown) => boolean;
+  handoffShapeValid: boolean;
+};
+
 type TurnState = {
   threadId: string;
   turnId?: string;
@@ -65,8 +78,9 @@ type TurnState = {
   runId: string;
   req: InferenceRunRequest;
   opts: InferenceRunOptions;
-  text: string;
-  reasoning: string;
+  textParts: string[];
+  hasText: boolean;
+  reasoningParts: string[];
   reasoningItems: Set<string>;
   usage?: TokenUsage;
   contextWindow?: number;
@@ -105,6 +119,39 @@ export type CodexAuthStatus = {
 
 function hash(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function updateStable(hasher: Hash, value: unknown): void {
+  if (Array.isArray(value)) {
+    hasher.update("[");
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) hasher.update(",");
+      updateStable(hasher, value[i]);
+    }
+    hasher.update("]");
+    return;
+  }
+  if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    const keys = Object.keys(object).sort();
+    hasher.update("{");
+    for (let i = 0; i < keys.length; i += 1) {
+      if (i > 0) hasher.update(",");
+      const key = keys[i]!;
+      hasher.update(JSON.stringify(key));
+      hasher.update(":");
+      updateStable(hasher, object[key]);
+    }
+    hasher.update("}");
+    return;
+  }
+  hasher.update(JSON.stringify(value) ?? "null");
+}
+
+function hashStable(value: unknown): string {
+  const hasher = createHash("sha256");
+  updateStable(hasher, value);
+  return hasher.digest("hex");
 }
 
 function stable(value: unknown): string {
@@ -250,9 +297,34 @@ function optionalDetail(label: string, value: unknown): string[] {
 }
 
 function jsonSchemaValidator(schema: Record<string, unknown>): (value: unknown) => boolean {
+  let cacheKey: string | undefined;
   try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
-    return ajv.compile(schema);
+    cacheKey = JSON.stringify(schema);
+  } catch {
+    // Fall through to uncached compile to preserve exact error message.
+  }
+  if (cacheKey !== undefined) {
+    const cached = validatorCache.get(cacheKey);
+    if (cached) {
+      validatorCache.delete(cacheKey);
+      validatorCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+  try {
+    const isolated = cacheKey === undefined || cacheKey.includes('"$id"') || cacheKey.includes('"$dynamicAnchor"');
+    const ajv = isolated
+      ? new Ajv2020({ allErrors: false, strict: false, validateFormats: false })
+      : sharedAjv;
+    const validator = ajv.compile(schema) as (value: unknown) => boolean;
+    if (cacheKey !== undefined) {
+      if (validatorCache.size >= VALIDATOR_CACHE_MAX) {
+        const oldest = validatorCache.keys().next().value;
+        if (oldest !== undefined) validatorCache.delete(oldest);
+      }
+      validatorCache.set(cacheKey, validator);
+    }
+    return validator;
   } catch (error) {
     throw new InferencePluginError("invalid_request", `Invalid outputSchema: ${error instanceof Error ? error.message : "schema compilation failed"}.`);
   }
@@ -336,6 +408,9 @@ export class WindlineCodex {
   private authPromise?: Promise<void>;
   private apiKeyLoginAttempted = false;
   private models?: ModelInfo[];
+  private modelsLoad?: Promise<ModelInfo[]>;
+  private modelsGeneration = 0;
+  private cachedScope?: InferenceScopeProvider;
   private catalogError?: InferencePluginError;
   private toolFreeCatalog?: Awaited<ReturnType<typeof prepareToolFreeCatalog>>;
   private disabledGroups = disabledToolGroups();
@@ -427,6 +502,7 @@ export class WindlineCodex {
   }
 
   scope(): InferenceScopeProvider {
+    if (this.cachedScope) return this.cachedScope;
     const methods = {
       getCapabilities: async (call: CallInfo) => this.getCapabilities(call),
       listModels: async (call: CallInfo) => this.listModels(call),
@@ -436,6 +512,7 @@ export class WindlineCodex {
     for (const name of this.methodNames) {
       if (typeof (methods as unknown as Record<string, unknown>)[name] !== "function") throw new Error(`Missing inference method: ${name}`);
     }
+    this.cachedScope = methods;
     return methods;
   }
 
@@ -462,7 +539,7 @@ export class WindlineCodex {
     await this.rpc?.close();
     this.rpc = undefined;
     for (const path of this.scratchPaths) {
-      try { await (await import("node:fs/promises")).rm(path, { recursive: true, force: true }); } catch { /* cleanup is best effort */ }
+      try { await rm(path, { recursive: true, force: true }); } catch { /* cleanup is best effort */ }
     }
     this.scratchPaths.clear();
     for (const resolve of this.loginWaiters.values()) resolve({ success: false });
@@ -520,6 +597,8 @@ export class WindlineCodex {
       this.authReady = false;
       this.authFingerprint = "unknown";
       this.models = undefined;
+      this.modelsLoad = undefined;
+      this.modelsGeneration += 1;
       this.modelContextWindow.clear();
     } finally {
       this.cliLoginInProgress = false;
@@ -554,6 +633,8 @@ export class WindlineCodex {
     this.authFingerprint = "unknown";
     this.apiKeyLoginAttempted = false;
     this.models = undefined;
+    this.modelsLoad = undefined;
+    this.modelsGeneration += 1;
     this.modelContextWindow.clear();
     return this.hasConfiguredApiKey();
   }
@@ -737,7 +818,7 @@ export class WindlineCodex {
     const email = account && typeof account.email === "string" ? account.email : "";
     const workspaceName = account && typeof account.workspaceName === "string" ? account.workspaceName : "";
     const authMode = account && typeof account.type === "string" ? account.type : (apiKey ? "apiKey" : "codex-home");
-    this.authFingerprint = hash(stable({ authMode, userId, email, workspaceName, key: this.authSecretHash }));
+    this.authFingerprint = hashStable({ authMode, userId, email, workspaceName, key: this.authSecretHash });
     this.authReady = true;
   }
 
@@ -788,6 +869,7 @@ export class WindlineCodex {
 
   private async listModels(call: CallInfo): Promise<ModelInfo[]> {
     this.requirePermission(call, inferencePermissions.modelsRead);
+    if (this.models && this.authReady && !this.closed && !this.catalogError) return this.models;
     return this.login.use(async () => {
       await this.ensureServer();
       return this.fetchModels();
@@ -797,66 +879,79 @@ export class WindlineCodex {
   private async fetchModels(force = false, signal?: AbortSignal): Promise<ModelInfo[]> {
     throwIfAborted(signal);
     if (this.models && !force) return this.models;
-    const rpc = await abortable(this.ensureServer(), signal);
-    const data: Record<string, unknown>[] = [];
-    let cursor: string | undefined;
-    const cursors = new Set<string>();
-    do {
-      const page = await rpc.request<{ data?: unknown; nextCursor?: unknown }>("model/list", {
-        ...(this.config.modelProvider ? { modelProvider: this.config.modelProvider } : {}),
-        ...(cursor ? { cursor } : {}),
-        limit: 100,
-        includeHidden: true,
-      }, { signal });
-      if (Array.isArray(page.data)) data.push(...page.data.filter(isObject));
-      const nextCursor = typeof page.nextCursor === "string" && page.nextCursor.length ? page.nextCursor : undefined;
-      if (nextCursor && (cursors.has(nextCursor) || cursors.size >= 1_000)) {
-        throw new InferencePluginError("provider_error", "Codex model pagination did not advance.");
-      }
-      if (nextCursor) cursors.add(nextCursor);
-      cursor = nextCursor;
-    } while (cursor);
-    throwIfAborted(signal);
-    this.models = data.map((model, pickerOrder) => {
-      const efforts = Array.isArray(model.supportedReasoningEfforts)
-        ? model.supportedReasoningEfforts.flatMap((effort) => isObject(effort) && typeof effort.reasoningEffort === "string" && EFFORTS.includes(effort.reasoningEffort as ReasoningEffort) ? [effort.reasoningEffort as ReasoningEffort] : [])
-        : [];
-      const serviceTiers = Array.isArray(model.serviceTiers) ? model.serviceTiers.filter(isObject) : [];
-      const tierIds = serviceTiers.map((tier) => tier.id);
-      const fastTier = tierIds.includes("priority") ? "priority"
-        : tierIds.includes("fast") ? "fast"
-        : Array.isArray(model.additionalSpeedTiers) && model.additionalSpeedTiers.includes("fast") ? "priority"
-        : undefined;
-      const modalities = Array.isArray(model.inputModalities) ? model.inputModalities : [];
-      const id = String(model.id ?? model.model ?? "");
-      const contextWindow = Number(model.contextWindow ?? model.contextWindowTokens ?? model.maxContextTokens);
-      const rawVisibility = typeof model.visibility === "string" ? model.visibility.toLowerCase() : undefined;
-      const visibility = rawVisibility === "list" || rawVisibility === "hide" || rawVisibility === "none"
-        ? rawVisibility
-        : model.hidden === true ? "hide" : "list";
-      return {
-        provider: PROVIDER,
-        id,
-        label: String(model.displayName ?? id),
-        supportsTools: true,
-        supportsStreaming: true,
-        supportsStructuredOutput: true,
-        supportsImages: modalities.some((modality) => String(modality).toLowerCase() === "image"),
-        supportsFast: !!fastTier,
-        ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
-        ...(efforts.length ? { efforts: [...new Set(efforts)] } : {}),
-        metadata: {
-          ...(fastTier ? { fastTier } : {}),
-          visibility,
-          pickerOrder,
-          hidden: visibility !== "list" || model.hidden === true,
-          default: model.isDefault === true,
-          serviceTiers: serviceTiers.map((tier) => ({ id: tier.id, name: tier.name })),
-          ...(typeof model.description === "string" ? { description: model.description } : {}),
-        },
-      } satisfies ModelInfo;
-    }).filter((model) => model.id.length > 0 && (!this.toolFreeCatalog || this.toolFreeCatalog.models.has(model.id)));
-    return this.models;
+    if (!force && this.modelsLoad) return abortable(this.modelsLoad, signal);
+    const generation = this.modelsGeneration;
+    const rpcSignal = force ? signal : undefined;
+    const load = (async () => {
+      const rpc = await abortable(this.ensureServer(), rpcSignal);
+      const data: Record<string, unknown>[] = [];
+      let cursor: string | undefined;
+      const cursors = new Set<string>();
+      do {
+        const page = await rpc.request<{ data?: unknown; nextCursor?: unknown }>("model/list", {
+          ...(this.config.modelProvider ? { modelProvider: this.config.modelProvider } : {}),
+          ...(cursor ? { cursor } : {}),
+          limit: 100,
+          includeHidden: true,
+        }, { signal: rpcSignal });
+        if (Array.isArray(page.data)) data.push(...page.data.filter(isObject));
+        const nextCursor = typeof page.nextCursor === "string" && page.nextCursor.length ? page.nextCursor : undefined;
+        if (nextCursor && (cursors.has(nextCursor) || cursors.size >= 1_000)) {
+          throw new InferencePluginError("provider_error", "Codex model pagination did not advance.");
+        }
+        if (nextCursor) cursors.add(nextCursor);
+        cursor = nextCursor;
+      } while (cursor);
+      throwIfAborted(rpcSignal);
+      const parsed = data.map((model, pickerOrder) => {
+        const efforts = Array.isArray(model.supportedReasoningEfforts)
+          ? model.supportedReasoningEfforts.flatMap((effort) => isObject(effort) && typeof effort.reasoningEffort === "string" && EFFORTS.includes(effort.reasoningEffort as ReasoningEffort) ? [effort.reasoningEffort as ReasoningEffort] : [])
+          : [];
+        const serviceTiers = Array.isArray(model.serviceTiers) ? model.serviceTiers.filter(isObject) : [];
+        const tierIds = serviceTiers.map((tier) => tier.id);
+        const fastTier = tierIds.includes("priority") ? "priority"
+          : tierIds.includes("fast") ? "fast"
+          : Array.isArray(model.additionalSpeedTiers) && model.additionalSpeedTiers.includes("fast") ? "priority"
+          : undefined;
+        const modalities = Array.isArray(model.inputModalities) ? model.inputModalities : [];
+        const id = String(model.id ?? model.model ?? "");
+        const contextWindow = Number(model.contextWindow ?? model.contextWindowTokens ?? model.maxContextTokens);
+        const rawVisibility = typeof model.visibility === "string" ? model.visibility.toLowerCase() : undefined;
+        const visibility = rawVisibility === "list" || rawVisibility === "hide" || rawVisibility === "none"
+          ? rawVisibility
+          : model.hidden === true ? "hide" : "list";
+        return {
+          provider: PROVIDER,
+          id,
+          label: String(model.displayName ?? id),
+          supportsTools: true,
+          supportsStreaming: true,
+          supportsStructuredOutput: true,
+          supportsImages: modalities.some((modality) => String(modality).toLowerCase() === "image"),
+          supportsFast: !!fastTier,
+          ...(Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}),
+          ...(efforts.length ? { efforts: [...new Set(efforts)] } : {}),
+          metadata: {
+            ...(fastTier ? { fastTier } : {}),
+            visibility,
+            pickerOrder,
+            hidden: visibility !== "list" || model.hidden === true,
+            default: model.isDefault === true,
+            serviceTiers: serviceTiers.map((tier) => ({ id: tier.id, name: tier.name })),
+            ...(typeof model.description === "string" ? { description: model.description } : {}),
+          },
+        } satisfies ModelInfo;
+      }).filter((model) => model.id.length > 0 && (!this.toolFreeCatalog || this.toolFreeCatalog.models.has(model.id)));
+      if (!this.closed && generation === this.modelsGeneration) this.models = parsed;
+      return parsed;
+    })();
+    if (!force) {
+      this.modelsLoad = load;
+      void load.finally(() => {
+        if (this.modelsLoad === load) this.modelsLoad = undefined;
+      }).catch(() => undefined);
+    }
+    return abortable(load, signal);
   }
 
   private requirePermission(call: CallInfo, permission: string, delegation?: string): void {
@@ -897,7 +992,7 @@ export class WindlineCodex {
     };
     if (opts.signal?.aborted) return finish({ reason: "cancelled", text: "" });
     try {
-      this.validateRequest(original);
+      const validation = this.validateRequest(original);
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools) {
@@ -929,8 +1024,8 @@ export class WindlineCodex {
         if (Object.hasOwn(data, "fast")) effective.fast = data.fast as boolean | undefined;
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
-          this.validateRequest(effective);
-          result = await this.login.use(() => this.executeRun(runId, call, effective, opts, effectiveHandoffTokenCap(this.config)));
+          this.validateEditableFields(effective);
+          result = await this.login.use(() => this.executeRun(runId, call, effective, opts, effectiveHandoffTokenCap(this.config), validation));
         } catch (error) {
           const mapped = this.safeError(error);
           result = opts.signal?.aborted || mapped.code === "cancelled"
@@ -952,41 +1047,58 @@ export class WindlineCodex {
     }
   }
 
-  private validateRequest(req: InferenceRunRequest): void {
+  private validateEditableFields(req: InferenceRunRequest): void {
     if (!req || typeof req !== "object" || typeof req.model !== "string" || !req.model.trim()) throw new InferencePluginError("invalid_request", "A model id is required.");
-    if (Boolean(req.handoff) === Boolean(req.messages)) throw new InferencePluginError("invalid_request", "Exactly one of messages or handoff is required.");
     if (req.effort && !EFFORTS.includes(req.effort)) throw new InferencePluginError("invalid_request", "Unsupported reasoning effort.");
     if (req.maxOutputTokens !== undefined && (!Number.isInteger(req.maxOutputTokens) || req.maxOutputTokens < 1)) throw new InferencePluginError("invalid_request", "maxOutputTokens must be a positive integer.");
     if (req.maxOutputTokens !== undefined) throw new InferencePluginError("invalid_request", "Codex app-server does not expose a per-turn maxOutputTokens setting.");
-    if (req.outputSchema) jsonSchemaValidator(req.outputSchema);
+  }
+
+  private validateRequest(req: InferenceRunRequest): RequestValidation {
+    this.validateEditableFields(req);
+    if (Boolean(req.handoff) === Boolean(req.messages)) throw new InferencePluginError("invalid_request", "Exactly one of messages or handoff is required.");
+    const outputValidator = req.outputSchema ? jsonSchemaValidator(req.outputSchema) : undefined;
     if (req.messages) {
       if (!Array.isArray(req.messages) || req.messages.length === 0) throw new InferencePluginError("invalid_request", "messages must contain at least one message.");
       for (const message of req.messages) {
         if (!message || typeof message.id !== "string" || !Array.isArray(message.parts)) throw new InferencePluginError("invalid_request", "Invalid inference message.");
       }
     }
+    let handoffShapeValid = false;
     if (req.handoff) {
       const handoff = req.handoff;
       if (handoff.version !== 1 || typeof handoff.sessionId !== "string" || !handoff.sessionId || !Array.isArray(handoff.entries)) throw new InferencePluginError("invalid_request", "Invalid context handoff.");
+      handoffShapeValid = true;
       const ids = new Set<string>();
       let seq = -Infinity;
       for (const entry of handoff.entries) {
         if (!entry || typeof entry.id !== "string" || ids.has(entry.id) || !Array.isArray(entry.parts) || !Number.isFinite(entry.seq) || entry.seq <= seq) throw new InferencePluginError("invalid_request", "Handoff entries require unique ids and increasing sequence numbers.");
+        if (typeof entry.hash !== "string") handoffShapeValid = false;
         ids.add(entry.id);
         seq = entry.seq;
         for (const part of entry.parts) {
+          if (!isObject(part) || typeof part.type !== "string") handoffShapeValid = false;
           if (part.type === "attachment_ref" && (!part.attachmentId || !part.mimeType)) throw new InferencePluginError("invalid_request", "Invalid handoff attachment reference.");
         }
       }
       if (!handoff.input?.fromEntryId || !ids.has(handoff.input.fromEntryId)) throw new InferencePluginError("invalid_request", "handoff.input.fromEntryId must name an entry in the handoff.");
     }
+    return { ...(outputValidator ? { outputValidator } : {}), handoffShapeValid };
   }
 
-  private async executeRun(runId: string, call: CallInfo, req: InferenceRunRequest, opts: InferenceRunOptions, handoffTokenCap: number): Promise<InferenceRunResult> {
+  private async executeRun(
+    runId: string,
+    call: CallInfo,
+    req: InferenceRunRequest,
+    opts: InferenceRunOptions,
+    handoffTokenCap: number,
+    validation: RequestValidation,
+  ): Promise<InferenceRunResult> {
     const sessionId = req.handoff?.sessionId;
+    const { outputValidator, handoffShapeValid } = validation;
     const run = async (): Promise<InferenceRunResult> => {
       throwIfAborted(opts.signal);
-      const input = await abortable(turnInput(req, opts), opts.signal);
+      const input = await abortable(turnInputInternal(req, opts, handoffShapeValid), opts.signal);
       throwIfAborted(opts.signal);
       const rpc = await abortable(this.ensureServer(), opts.signal);
       throwIfAborted(opts.signal);
@@ -997,7 +1109,7 @@ export class WindlineCodex {
       const tools = canonToolSpecs(req.handoff?.tools ?? opts.tools?.list() ?? []);
       const promptHash = req.handoff?.systemPromptHash ?? hash(req.systemPrompt ?? "");
       const compatibility = this.compatibility(promptHash, tools, req.allowNativeTools === true);
-      if (!sessionId) return this.runOneShot(rpc, runId, req, opts, tools, model, requestedEffort, input);
+      if (!sessionId) return this.runOneShot(rpc, runId, req, opts, tools, model, requestedEffort, input, outputValidator);
       return this.withSessionLock(sessionId, async () => {
         throwIfAborted(opts.signal);
         const handoff = req.handoff!;
@@ -1010,8 +1122,8 @@ export class WindlineCodex {
           ...(record?.contextTokens ? { contextTokens: record.contextTokens } : {}),
           ...(req.systemPrompt ? { systemPrompt: req.systemPrompt } : {}),
         };
-        const resume = record && canResume(record, handoff, compatibility);
-        if (record && resume) {
+        const plan = planResume(record, handoff, compatibility, handoffShapeValid);
+        if (record && plan.canResume) {
           let injectionAttempted = false;
           try {
             const response = await rpc.request<Record<string, unknown>>("thread/resume", {
@@ -1025,9 +1137,9 @@ export class WindlineCodex {
               config: this.codexConfigOverrides(req.allowNativeTools === true, tools),
             }, { signal: opts.signal });
             threadId = this.threadIdFrom(response, record.threadId);
-            imported = missedHistory(record, handoff);
+            imported = plan.missed;
             if (imported.length) {
-              const items = historyItems(handoff, imported, historyOpts);
+              const items = historyItemsInternal(handoff, imported, historyOpts, handoffShapeValid);
               injectionAttempted = true;
               await rpc.request("thread/inject_items", { threadId, items }, { signal: opts.signal });
             }
@@ -1043,13 +1155,13 @@ export class WindlineCodex {
         }
         if (!threadId) {
           throwIfAborted(opts.signal);
-          imported = missedHistory(undefined, handoff);
+          imported = plan.allPrior;
           const startParams = this.threadStartParams(req, tools, false);
           const started = await rpc.request<Record<string, unknown>>("thread/start", startParams, { signal: opts.signal });
           threadId = this.threadIdFrom(started);
           if (imported.length) {
             try {
-              const items = historyItems(handoff, imported, { ...historyOpts, contextTokens: undefined });
+              const items = historyItemsInternal(handoff, imported, { ...historyOpts, contextTokens: undefined }, handoffShapeValid);
               await rpc.request("thread/inject_items", { threadId, items }, { signal: opts.signal });
             } catch (error) {
               await this.cache!.delete(sessionId);
@@ -1078,6 +1190,7 @@ export class WindlineCodex {
         opts.signal?.addEventListener("abort", abort, { once: true });
         if (opts.signal?.aborted) abort();
         let turnStartAttempted = false;
+        let writtenRecord: SessionRecord | undefined;
         try {
           let response: Record<string, unknown>;
           let startRequest: Promise<Record<string, unknown>> | undefined;
@@ -1113,7 +1226,7 @@ export class WindlineCodex {
               }
               if (sessionId) await this.cache!.delete(sessionId);
               turnState.cancel();
-              return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true);
+              return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true, outputValidator, writtenRecord);
             }
             if (sessionId) await this.cache!.delete(sessionId);
             throw error;
@@ -1127,37 +1240,37 @@ export class WindlineCodex {
           if (turnWasCancelled(turnState)) interrupt();
           if (turnWasCancelled(turnState)) {
             if (sessionId) await this.cache!.delete(sessionId);
-            return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true);
+            return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true, outputValidator, writtenRecord);
           }
-          if (record) {
-            await this.cache!.set(sessionId, {
-              ...record,
-              threadId,
-              compatibility,
-              model: req.model,
-              ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
-              ...(requestedEffort ? { effort: requestedEffort } : {}),
-            });
-          } else {
-            await this.cache!.set(sessionId, {
-              threadId,
-              compatibility,
-              model: req.model,
-              ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
-              ...(requestedEffort ? { effort: requestedEffort } : {}),
-              seen: imported.map((entry) => ({ id: entry.id, hash: entry.hash })),
-              served: [],
-              compactions: [],
-            });
-          }
+          const nextRecord: SessionRecord = record
+            ? {
+                ...record,
+                threadId,
+                compatibility,
+                model: req.model,
+                ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
+                ...(requestedEffort ? { effort: requestedEffort } : {}),
+              }
+            : {
+                threadId,
+                compatibility,
+                model: req.model,
+                ...(req.workspaceDir ? { cwd: req.workspaceDir } : {}),
+                ...(requestedEffort ? { effort: requestedEffort } : {}),
+                seen: imported.map((entry) => ({ id: entry.id, hash: entry.hash })),
+                served: [],
+                compactions: [],
+              };
+          await this.cache!.set(sessionId, nextRecord);
+          writtenRecord = nextRecord;
           const settled = await this.awaitTurn(turnState);
           if (settled.cancelled) await interruptPromise;
-          return await this.resultForTurn(runId, req, turnState, settled.turn, call);
+          return await this.resultForTurn(runId, req, turnState, settled.turn, call, false, outputValidator, writtenRecord);
         } catch (error) {
           if (opts.signal?.aborted || turnWasCancelled(turnState)) {
             turnState.cancel();
             interrupt();
-            return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true);
+            return await this.resultForTurn(runId, req, turnState, { status: "interrupted" }, call, true, outputValidator, writtenRecord);
           }
           turnState.fail(error);
           if (sessionId) await this.cache!.delete(sessionId);
@@ -1269,6 +1382,7 @@ export class WindlineCodex {
     model: ModelInfo,
     effort?: ReasoningEffort,
     input: unknown[] = [],
+    outputValidator?: (value: unknown) => boolean,
   ): Promise<InferenceRunResult> {
     const started = await rpc.request<Record<string, unknown>>("thread/start", this.threadStartParams(req, tools, true), { signal: opts.signal });
     const threadId = this.threadIdFrom(started);
@@ -1289,7 +1403,7 @@ export class WindlineCodex {
     if (opts.signal?.aborted) abort();
     let turnStartAttempted = false;
     try {
-      if (turnWasCancelled(state)) return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true);
+      if (turnWasCancelled(state)) return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true, outputValidator);
       turnStartAttempted = true;
       const startController = new AbortController();
       let startRequest: Promise<Record<string, unknown>>;
@@ -1334,12 +1448,12 @@ export class WindlineCodex {
         ? { turn: { status: "interrupted" }, cancelled: true }
         : await this.awaitTurn(state);
       if (settled.cancelled) await interruptPromise;
-      return await this.resultForTurn(runId, req, state, settled.turn, undefined);
+      return await this.resultForTurn(runId, req, state, settled.turn, undefined, false, outputValidator);
     } catch (error) {
       if (opts.signal?.aborted || turnWasCancelled(state)) {
         state.cancel();
         interrupt();
-        return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true);
+        return this.resultForTurn(runId, req, state, { status: "interrupted" }, undefined, true, outputValidator);
       }
       state.fail(error);
       throw error;
@@ -1389,8 +1503,9 @@ export class WindlineCodex {
             return;
           }
           state.terminal = "completed";
-          if (!state.text && typeof turn.lastAgentMessage === "string" && turn.lastAgentMessage) {
-            state.text = turn.lastAgentMessage;
+          if (!state.hasText && typeof turn.lastAgentMessage === "string" && turn.lastAgentMessage) {
+            state.textParts.push(turn.lastAgentMessage);
+            state.hasText = true;
             safeCallback(state.opts.onEvent, { type: "text_delta", text: turn.lastAgentMessage });
           }
           state.controller.abort();
@@ -1410,7 +1525,7 @@ export class WindlineCodex {
           resolveDone({ turn: { status: "failed" }, cancelled: false });
         }, controller: new AbortController(), allowedTools: new Set(tools.map((tool) => tool.name)), toolCalls: new Set(),
         pendingFilePaths: new Map(),
-        text: "", reasoning: "", reasoningItems: new Set(), compactions: [], accepted: false, settled: false,
+        textParts: [], hasText: false, reasoningParts: [], reasoningItems: new Set(), compactions: [], accepted: false, settled: false,
         ...(effortUsed ? { effortUsed } : {}),
         ...(currentEntryBeforeTurn ? { currentEntryBeforeTurn } : {}),
       };
@@ -1431,24 +1546,29 @@ export class WindlineCodex {
     turn: Record<string, unknown>,
     call?: CallInfo,
     cancelled = false,
+    outputValidator?: (value: unknown) => boolean,
+    preloadedRecord?: SessionRecord,
   ): Promise<InferenceRunResult> {
     state.settled = true;
     const status = cancelled || turnWasCancelled(state) || turn.status === "interrupted" ? "cancelled" : turn.status;
+    const streamedText = state.textParts.length ? state.textParts.join("") : "";
+    const reasoning = state.reasoningParts.length ? state.reasoningParts.join("") : "";
     let result: InferenceRunResult;
     if (status === "cancelled") {
-      result = { reason: "cancelled", text: state.text, ...(state.reasoning ? { reasoning: state.reasoning } : {}), ...(state.usage ? { usage: state.usage } : {}), ...(state.compactions.length ? { compactions: state.compactions } : {}), ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}) };
+      result = { reason: "cancelled", text: streamedText, ...(reasoning ? { reasoning } : {}), ...(state.usage ? { usage: state.usage } : {}), ...(state.compactions.length ? { compactions: state.compactions } : {}), ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}) };
     } else if (status !== "completed" || state.failed) {
       const error = this.safeError(state.error ?? parseTurnFailure(turn));
-      result = { reason: "error", text: state.text, ...(state.reasoning ? { reasoning: state.reasoning } : {}), ...(state.usage ? { usage: state.usage } : {}), ...(state.compactions.length ? { compactions: state.compactions } : {}), ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}), error };
+      result = { reason: "error", text: streamedText, ...(reasoning ? { reasoning } : {}), ...(state.usage ? { usage: state.usage } : {}), ...(state.compactions.length ? { compactions: state.compactions } : {}), ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}), error };
     } else {
       const lastMessage = typeof turn.lastAgentMessage === "string" ? turn.lastAgentMessage : "";
-      const text = state.text || lastMessage;
+      const text = streamedText || lastMessage;
       let structuredOutput: unknown;
       let outputError: InferenceError | undefined;
       if (req.outputSchema) {
         try {
           const candidate: unknown = JSON.parse(text);
-          if (!jsonSchemaValidator(req.outputSchema)(candidate)) throw new Error("Codex output does not match outputSchema.");
+          const validate = outputValidator ?? jsonSchemaValidator(req.outputSchema);
+          if (!validate(candidate)) throw new Error("Codex output does not match outputSchema.");
           structuredOutput = candidate;
         } catch (error) {
           outputError = { code: "provider_error", message: error instanceof Error ? error.message : "Codex returned invalid structured output.", retryable: false };
@@ -1457,7 +1577,7 @@ export class WindlineCodex {
       result = {
         reason: outputError ? "error" : "stop",
         text,
-        ...(state.reasoning ? { reasoning: state.reasoning } : {}),
+        ...(reasoning ? { reasoning } : {}),
         ...(state.usage ? { usage: state.usage } : {}),
         ...(state.compactions.length ? { compactions: state.compactions } : {}),
         ...(state.effortUsed ? { effortUsed: state.effortUsed } : {}),
@@ -1467,15 +1587,16 @@ export class WindlineCodex {
     }
     if (req.handoff && call && state.accepted) {
       const sessionId = req.handoff.sessionId;
-      const record = await this.cache!.get(sessionId);
+      const record = preloadedRecord ?? await this.cache!.get(sessionId);
       if (record) {
         if (result.reason === "stop") {
           const currentEntries = req.handoff.entries;
           const reports = [...record.compactions, ...state.compactions];
+          const served = record.served.includes(runId) ? record.served : [...record.served, runId];
           await this.cache!.set(sessionId, {
             ...record,
             seen: currentEntries.map((entry) => ({ id: entry.id, hash: entry.hash })),
-            served: [...new Set([...record.served, runId])],
+            served,
             compactions: reports,
             ...(state.usage?.contextTokens !== undefined ? { contextTokens: state.usage.contextTokens } : {}),
           });
@@ -1508,6 +1629,8 @@ export class WindlineCodex {
       this.authPromise = undefined;
       this.apiKeyLoginAttempted = false;
       this.models = undefined;
+      this.modelsLoad = undefined;
+      this.modelsGeneration += 1;
       this.modelContextWindow.clear();
       for (const resolve of this.loginWaiters.values()) resolve({ success: false });
       this.loginWaiters.clear();
@@ -1543,6 +1666,8 @@ export class WindlineCodex {
     if (message.method === "account/updated") {
       this.authReady = false;
       this.models = undefined;
+      this.modelsLoad = undefined;
+      this.modelsGeneration += 1;
       this.modelContextWindow.clear();
       if (!this.cliLoginInProgress) void this.ensureAuth(true).catch(() => this.warn("Background authentication refresh failed."));
       return;
@@ -1608,30 +1733,51 @@ export class WindlineCodex {
 
   private onTurnMessage(state: TurnState, message: RpcMessage, params: Record<string, unknown>): void {
     if (state.terminal || state.settled) return;
-    if (message.method === "item/agentMessage/delta" && typeof params.delta === "string") {
-      state.text += params.delta;
-      safeCallback(state.opts.onEvent, { type: "text_delta", text: params.delta });
-    }
-    if (message.method === "item/reasoning/summaryTextDelta" && typeof params.delta === "string") {
-      const itemId = String(params.itemId ?? "");
-      state.reasoningItems.add(itemId);
-      state.reasoning += params.delta;
-      safeCallback(state.opts.onEvent, { type: "reasoning_delta", text: params.delta });
-    }
-    if (message.method === "item/reasoning/textDelta" && typeof params.delta === "string") {
-      const itemId = String(params.itemId ?? "");
-      if (!state.reasoningItems.has(itemId)) {
-        state.reasoning += params.delta;
-        safeCallback(state.opts.onEvent, { type: "reasoning_delta", text: params.delta });
-      }
-    }
-    if (message.method === "item/reasoning/summaryPartAdded") safeCallback(state.opts.onEvent, { type: "reasoning_delta", text: "\n" });
-    if (message.method === "item/started" && isObject(params.item)) this.onNativeToolStart(state, params.item);
-    if (message.method === "item/completed" && isObject(params.item)) this.onItemCompleted(state, params.item);
-    if (message.method === "thread/tokenUsage/updated" && isObject(params.tokenUsage)) this.onUsage(state, params.tokenUsage);
-    if (message.method === "error" && params.willRetry !== true) state.fail(this.turnError(params.error));
-    if (message.method === "turn/completed" && isObject(params.turn)) {
-      state.complete(params.turn);
+    switch (message.method) {
+      case "item/agentMessage/delta":
+        if (typeof params.delta === "string") {
+          if (params.delta.length > 0) {
+            state.textParts.push(params.delta);
+            state.hasText = true;
+          }
+          safeCallback(state.opts.onEvent, { type: "text_delta", text: params.delta });
+        }
+        return;
+      case "item/reasoning/summaryTextDelta":
+        if (typeof params.delta === "string") {
+          const itemId = String(params.itemId ?? "");
+          state.reasoningItems.add(itemId);
+          if (params.delta.length > 0) state.reasoningParts.push(params.delta);
+          safeCallback(state.opts.onEvent, { type: "reasoning_delta", text: params.delta });
+        }
+        return;
+      case "item/reasoning/textDelta":
+        if (typeof params.delta === "string") {
+          const itemId = String(params.itemId ?? "");
+          if (!state.reasoningItems.has(itemId)) {
+            if (params.delta.length > 0) state.reasoningParts.push(params.delta);
+            safeCallback(state.opts.onEvent, { type: "reasoning_delta", text: params.delta });
+          }
+        }
+        return;
+      case "item/reasoning/summaryPartAdded":
+        safeCallback(state.opts.onEvent, { type: "reasoning_delta", text: "\n" });
+        return;
+      case "item/started":
+        if (isObject(params.item)) this.onNativeToolStart(state, params.item);
+        return;
+      case "item/completed":
+        if (isObject(params.item)) this.onItemCompleted(state, params.item);
+        return;
+      case "thread/tokenUsage/updated":
+        if (isObject(params.tokenUsage)) this.onUsage(state, params.tokenUsage);
+        return;
+      case "error":
+        if (params.willRetry !== true) state.fail(this.turnError(params.error));
+        return;
+      case "turn/completed":
+        if (isObject(params.turn)) state.complete(params.turn);
+        return;
     }
   }
 
@@ -1657,8 +1803,9 @@ export class WindlineCodex {
 
   private onItemCompleted(state: TurnState, item: Record<string, unknown>): void {
     if (typeof item.id === "string") state.pendingFilePaths.delete(item.id);
-    if (item.type === "agentMessage" && typeof item.text === "string" && !state.text) {
-      state.text = item.text;
+    if (item.type === "agentMessage" && typeof item.text === "string" && !state.hasText && item.text.length > 0) {
+      state.textParts.push(item.text);
+      state.hasText = true;
     }
     if (item.type === "contextCompaction") {
       const boundary = state.currentEntryBeforeTurn;
@@ -1922,16 +2069,25 @@ export class WindlineCodex {
       if (!record || !record.seen.length) return { status: "unavailable" };
       const tools = canonToolSpecs(req.handoff.tools);
       const promptHash = req.handoff.systemPromptHash ?? hash("");
-      const compatible = [false, true].some((allowNativeTools) => canResume(
-        record,
-        req.handoff,
-        this.compatibility(promptHash, tools, allowNativeTools),
-      ));
-      if (!compatible || missedHistory(record, req.handoff).length > 0) return { status: "unavailable" };
-      const boundary = [...req.handoff.entries].reverse().find((entry) =>
-        record.seen.some((seen) => seen.id === entry.id && seen.hash === entry.hash) ||
-        (entry.origin?.provider === PROVIDER && typeof entry.origin.runId === "string" && record.served.includes(entry.origin.runId)),
-      )?.id;
+      const toolHash = hashStable(tools);
+      const compatFalse = this.compatibility(promptHash, tools, false, toolHash);
+      const compatTrue = this.compatibility(promptHash, tools, true, toolHash);
+      const plan = planResume(record, req.handoff, [compatFalse, compatTrue], false);
+      if (!plan.canResume || plan.missed.length > 0) return { status: "unavailable" };
+      const seenMap = plan.seenMap!;
+      const servedSet = plan.servedSet!;
+      let boundary: string | undefined;
+      for (let i = req.handoff.entries.length - 1; i >= 0; i -= 1) {
+        const entry = req.handoff.entries[i]!;
+        const seen = seenMap.get(entry.id);
+        if (
+          (seen !== undefined && seen.hash === entry.hash) ||
+          (entry.origin?.provider === PROVIDER && typeof entry.origin.runId === "string" && servedSet.has(entry.origin.runId))
+        ) {
+          boundary = entry.id;
+          break;
+        }
+      }
       if (!boundary) throw new InferencePluginError("provider_error", "Codex native compaction has no matching Windline history boundary.");
       try {
         await rpc.request("thread/resume", {
@@ -2045,21 +2201,26 @@ export class WindlineCodex {
     await this.context!.emit("inference@1", "Compaction", data);
   }
 
-  private compatibility(promptHash: string, tools: InferenceToolSpec[], nativeTools: boolean): string {
-    return hash(stable({
+  private compatibility(
+    promptHash: string,
+    tools: InferenceToolSpec[],
+    nativeTools: boolean,
+    precomputedToolHash?: string,
+  ): string {
+    return hashStable({
       provider: PROVIDER,
       modelProvider: this.config.modelProvider ?? "default",
       binary: this.config.codexPath ?? "codex",
       auth: this.authFingerprint,
       promptHash,
-      toolHash: hash(stable(tools)),
+      toolHash: precomputedToolHash ?? hashStable(tools),
       ...this.windlineToolConfig(tools),
       nativeTools,
       sandbox: this.sandboxFor(nativeTools),
       approvalPolicy: "untrusted",
       nativeToolConfig: this.config.allowNativeTools === true,
       toolSettings: this.toolSettings(nativeTools),
-    }));
+    });
   }
 
   private sandboxFor(allowNativeTools: boolean): "read-only" | "workspace-write" {
@@ -2144,7 +2305,7 @@ export class WindlineCodex {
 }
 
 function isNativeTool(item: Record<string, unknown>): boolean {
-  return ["commandExecution", "fileChange", "webSearch", "imageView", "imageGeneration", "mcpToolCall", "plan", "collabAgentToolCall", "sleep"].includes(String(item.type));
+  return typeof item.type === "string" && NATIVE_TOOL_TYPES.has(item.type);
 }
 
 function nativeToolName(item: Record<string, unknown>): string {
