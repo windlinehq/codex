@@ -8,7 +8,7 @@ import type {
 } from "@windline/sdk";
 import { InferencePluginError } from "./errors.js";
 import { WindlineCodex } from "./codex.js";
-import { runCodexCli } from "./cli.js";
+import { resolveCodexCliArgs, runCodexCli } from "./cli.js";
 import { groups, toolLabels } from "./native.js";
 import { needsNewCodexServer, parseCodexConfig, validateCodexConfig } from "./config.js";
 
@@ -170,12 +170,17 @@ const plugin: PluginDefinition = {
     codex = undefined;
     await Promise.all([...runtimes].map(runtime => runtime.close()));
   },
-  async run({ args }: PluginRunInvocation): Promise<number> {
+  async run(invocation: PluginRunInvocation): Promise<number> {
     if (!codex) {
       console.error("windline-codex has not finished initializing.");
       return 1;
     }
-    return withCodex(runtime => runtime.login.cli(args, () => runCodexCli(runtime, args)));
+    const { args, cli } = invocation;
+    let selectedArgs: readonly string[] | undefined;
+    try { selectedArgs = await resolveCodexCliArgs(args, cli); }
+    catch (error) { return cli?.printError(error) ?? 1; }
+    if (!selectedArgs) return 0;
+    return withCodex(runtime => runtime.login.cli(selectedArgs!, () => runCodexCli(runtime, selectedArgs!, cli)));
   },
 };
 
