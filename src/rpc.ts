@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import { InferencePluginError } from "./errors.js";
 
 export type RpcMessage = {
@@ -26,10 +26,12 @@ export class CodexAppServer {
   private failure?: Error;
   private initialized = false;
   private startPromise?: Promise<void>;
-  private lineReader?: ReturnType<typeof createInterface>;
+  private cleanupStdout?: () => void;
   private readonly retiring = new Set<Promise<void>>();
   private readonly listeners = new Set<(message: RpcMessage) => void>();
+  private listenerSnapshot: ReadonlyArray<(message: RpcMessage) => void> = [];
   private readonly serverRequestListeners = new Set<(message: RpcMessage) => Promise<unknown> | unknown>();
+  private lastServerRequestListener?: (message: RpcMessage) => Promise<unknown> | unknown;
 
   constructor(
     private readonly codexPath: string,
@@ -42,12 +44,24 @@ export class CodexAppServer {
 
   onMessage(listener: (message: RpcMessage) => void): () => void {
     this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    this.listenerSnapshot = [...this.listeners];
+    return () => {
+      if (this.listeners.delete(listener)) {
+        this.listenerSnapshot = [...this.listeners];
+      }
+    };
   }
 
   onServerRequest(listener: (message: RpcMessage) => Promise<unknown> | unknown): () => void {
     this.serverRequestListeners.add(listener);
-    return () => this.serverRequestListeners.delete(listener);
+    this.lastServerRequestListener = listener;
+    return () => {
+      if (this.serverRequestListeners.delete(listener)) {
+        let last: ((message: RpcMessage) => Promise<unknown> | unknown) | undefined;
+        for (const item of this.serverRequestListeners) last = item;
+        this.lastServerRequestListener = last;
+      }
+    };
   }
 
   async start(): Promise<void> {
@@ -85,14 +99,48 @@ export class CodexAppServer {
       throw new InferencePluginError("provider_unavailable", "Codex app-server could not be started.", true);
     }
     this.child = child;
-    const reader = createInterface({ input: child.stdout });
-    this.lineReader = reader;
-    reader.on("line", (line) => this.readLine(line, child));
-    reader.on("close", () => {
+    const decoder = new StringDecoder("utf8");
+    let buffer = "";
+    const onData = (chunk: Buffer | string) => {
+      if (this.child !== child || this.failure) return;
+      buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+      let start = 0;
+      let newline = buffer.indexOf("\n", start);
+      while (newline !== -1) {
+        const end = newline > start && buffer.charCodeAt(newline - 1) === 13 ? newline - 1 : newline;
+        this.readLine(buffer.slice(start, end), child);
+        if (this.child !== child || this.failure) return;
+        start = newline + 1;
+        newline = buffer.indexOf("\n", start);
+      }
+      buffer = start === 0 ? buffer : buffer.slice(start);
+    };
+    const onEnd = () => {
+      if (this.child !== child || this.failure) return;
+      const tail = buffer + decoder.end();
+      buffer = "";
+      if (tail.length > 0) {
+        const line = tail.charCodeAt(tail.length - 1) === 13 ? tail.slice(0, -1) : tail;
+        if (line.length > 0) this.readLine(line, child);
+      }
       if (this.child === child && !this.closing && !this.failure) {
         this.fail(new Error("Codex app-server closed its output stream."), child);
       }
-    });
+    };
+    const onClose = () => {
+      if (this.child === child && !this.closing && !this.failure) {
+        this.fail(new Error("Codex app-server closed its output stream."), child);
+      }
+    };
+    child.stdout.on("data", onData);
+    child.stdout.on("end", onEnd);
+    child.stdout.on("close", onClose);
+    const cleanupStdout = () => {
+      child.stdout.off("data", onData);
+      child.stdout.off("end", onEnd);
+      child.stdout.off("close", onClose);
+    };
+    this.cleanupStdout = cleanupStdout;
     child.stderr.on("data", () => {});
     child.stdin.on("error", (error) => this.fail(error, child));
     child.stdin.on("close", () => this.fail(new Error("Codex app-server closed stdin."), child));
@@ -103,10 +151,10 @@ export class CodexAppServer {
         this.fail(new Error(`Codex app-server exited (${signal ?? code ?? "unknown"}).`), child);
       } else {
         this.child = undefined;
-        this.lineReader = undefined;
+        this.cleanupStdout = undefined;
         this.initialized = false;
       }
-      reader.close();
+      cleanupStdout();
     });
     try {
       await this.request("initialize", {
@@ -180,7 +228,8 @@ export class CodexAppServer {
       return;
     }
     this.rejectPending(new InferencePluginError("cancelled", "Codex app-server was unloaded."));
-    this.lineReader?.close();
+    this.cleanupStdout?.();
+    this.cleanupStdout = undefined;
     try { child.stdin.end(); } catch { /* The process may already have closed stdin. */ }
     const exited = new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) return resolve();
@@ -191,7 +240,7 @@ export class CodexAppServer {
     if (child.exitCode === null && child.signalCode === null) await this.retire(child);
     if (this.child === child) {
       this.child = undefined;
-      this.lineReader = undefined;
+      this.cleanupStdout = undefined;
     }
     this.initialized = false;
     this.closing = false;
@@ -234,15 +283,16 @@ export class CodexAppServer {
       void this.handleServerRequest(message, child);
       return;
     }
-    for (const listener of [...this.listeners]) {
-      try { listener(message); } catch { /* Event handlers must not break the JSON-RPC reader. */ }
+    const snapshot = this.listenerSnapshot;
+    for (let i = 0; i < snapshot.length; i += 1) {
+      try { snapshot[i]!(message); } catch { /* Event handlers must not break the JSON-RPC reader. */ }
     }
   }
 
   private async handleServerRequest(message: RpcMessage, child: ChildProcessWithoutNullStreams): Promise<void> {
     const id = message.id!;
     try {
-      const handler = [...this.serverRequestListeners].at(-1);
+      const handler = this.lastServerRequestListener;
       const result = handler ? await handler(message) : undefined;
       if (this.child === child && !this.failure) this.write(child, { id, result: result ?? {} });
     } catch {
@@ -254,12 +304,13 @@ export class CodexAppServer {
     if (!child || this.child !== child || this.failure || this.closing) return;
     this.failure = error;
     this.child = undefined;
-    this.lineReader?.close();
-    this.lineReader = undefined;
+    this.cleanupStdout?.();
+    this.cleanupStdout = undefined;
     this.initialized = false;
     this.rejectPending(new InferencePluginError("provider_unavailable", "Codex app-server process failed.", true));
-    for (const listener of [...this.listeners]) {
-      try { listener({ method: "$process/error" }); } catch { /* ignore */ }
+    const snapshot = this.listenerSnapshot;
+    for (let i = 0; i < snapshot.length; i += 1) {
+      try { snapshot[i]!({ method: "$process/error" }); } catch { /* ignore */ }
     }
     const retirement = this.retire(child);
     this.retiring.add(retirement);
