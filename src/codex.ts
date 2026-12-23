@@ -45,7 +45,8 @@ import { groups, disabledToolGroups, nativeToolCapabilities, nativeToolResult, n
 
 const PROVIDER = "windline-codex";
 const TOOL_NAMESPACE = "windline";
-const TURN_TIMEOUT = 10 * 60_000;
+const TURN_IDLE_TIMEOUT = 10 * 60_000;
+const COMPACT_TIMEOUT = 10 * 60_000;
 const LOGIN_TIMEOUT = 10 * 60_000;
 const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const toolNamePattern = /^[a-zA-Z0-9_-]+$/;
@@ -63,6 +64,7 @@ type RequestValidation = {
 };
 
 type TurnState = {
+  noteActivity?: () => void;
   threadId: string;
   turnId?: string;
   done: Promise<{ turn: Record<string, unknown>; cancelled: boolean }>;
@@ -1534,9 +1536,19 @@ export class WindlineCodex {
 
   private async awaitTurn(state: TurnState): Promise<{ turn: Record<string, unknown>; cancelled: boolean }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    timer = setTimeout(() => state.fail(new InferencePluginError("provider_unavailable", "Codex turn timed out.", true)), TURN_TIMEOUT);
+    state.noteActivity = () => {
+      if (timer) clearTimeout(timer);
+      if (state.terminal || state.settled) return;
+      timer = setTimeout(() => state.fail(new InferencePluginError(
+        "provider_unavailable", "Codex turn timed out after 10 minutes of inactivity.", true,
+      )), TURN_IDLE_TIMEOUT);
+    };
+    state.noteActivity();
     try { return await state.done; }
-    finally { if (timer) clearTimeout(timer); }
+    finally {
+      delete state.noteActivity;
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async resultForTurn(
@@ -1733,6 +1745,16 @@ export class WindlineCodex {
 
   private onTurnMessage(state: TurnState, message: RpcMessage, params: Record<string, unknown>): void {
     if (state.terminal || state.settled) return;
+    // Only progress on this turn counts. Ignore empty deltas, retries and connection noise.
+    const method = message.method ?? "";
+    if ((method.startsWith("item/") && /[dD]elta$/.test(method) &&
+          typeof params.delta === "string" && params.delta.length > 0) ||
+        ((method === "item/started" || method === "item/completed") && isObject(params.item)) ||
+        (method === "thread/tokenUsage/updated" && isObject(params.tokenUsage)) ||
+        (method === "turn/plan/updated" && Array.isArray(params.plan)) ||
+        (method === "item/mcpToolCall/progress" && typeof params.message === "string" && params.message.length > 0)) {
+      state.noteActivity?.();
+    }
     switch (message.method) {
       case "item/agentMessage/delta":
         if (typeof params.delta === "string") {
@@ -1902,11 +1924,13 @@ export class WindlineCodex {
           isObject(option) && typeof option.label === "string" && option.label
             ? [{ label: option.label, ...(typeof option.description === "string" && option.description
               ? { description: option.description } : {}) }] : []) : [];
+        state.noteActivity?.();
         const answer = await abortable(ask({
           prompt: question.question,
           toolCallId: params.itemId,
           ...(options.length ? { options } : {}),
         }, state.controller.signal), state.controller.signal);
+        state.noteActivity?.();
         if (this.nativeInteractionTurn(params) !== state) return { answers: {} };
         if (typeof answer !== "string" || !answer.trim()) break;
         answers.set(question.id, { answers: [answer] });
@@ -1970,6 +1994,7 @@ export class WindlineCodex {
     const prompt = `Codex requests approval for ${kind}.\n${details.join("\n")}`;
     const { itemId, turnId, threadId } = params;
     try {
+      state.noteActivity?.();
       const approved = await abortable(Promise.resolve().then(() => callback({
         prompt,
         toolCallId: itemId,
@@ -1997,6 +2022,7 @@ export class WindlineCodex {
           }),
         },
       }, state.controller.signal)), state.controller.signal);
+      state.noteActivity?.();
       return approved === true && this.nativeInteractionTurn(params) === state;
     } catch {
       return false;
@@ -2021,6 +2047,7 @@ export class WindlineCodex {
     if (typeof input === "string") {
       try { input = JSON.parse(input); } catch { return { errorMessage: "Tool arguments are not valid JSON.", success: false }; }
     }
+    state.noteActivity?.();
     safeCallback(state.opts.onEvent, { type: "tool_call_start", callId, name, input, mediation: "windline" });
     let result: InferenceToolResult;
     try {
@@ -2031,6 +2058,7 @@ export class WindlineCodex {
       result = { content: [{ type: "text", text: error instanceof Error ? error.message : "Tool call failed." }], isError: true };
     }
     if (state.terminal || state.settled) return { errorMessage: "The Codex turn ended before the tool completed.", success: false };
+    state.noteActivity?.();
     safeCallback(state.opts.onEvent, { type: "tool_call_end", callId, name, mediation: "windline", result });
     const contentItems = result.content.map((part) => {
       if (part.type === "image") return { type: "inputImage", imageUrl: `data:${part.mimeType};base64,${part.data}` };
@@ -2149,7 +2177,7 @@ export class WindlineCodex {
         if (startOutcome === "finished" && state.error) throw state.error;
         if (startOutcome === "finished" && (state.cancelled || opts.signal?.aborted)) throw cancelledError("Native Codex compaction was cancelled.");
         await startRequest;
-        await this.waitCompact(done, Math.min(TURN_TIMEOUT, effectiveInteractionTimeoutMs(this.config)));
+        await this.waitCompact(done, Math.min(COMPACT_TIMEOUT, effectiveInteractionTimeoutMs(this.config)));
         if (opts.signal?.aborted || state.cancelled) throw cancelledError("Native Codex compaction was cancelled.");
         if (state.error) throw state.error;
         if (!state.completed || !state.sawCompaction) throw new InferencePluginError("provider_error", "Codex native compaction completed without a contextCompaction item.");
