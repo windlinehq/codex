@@ -1,11 +1,14 @@
 import type { CliDocSpec, PluginCliHost } from "@windline/sdk";
-import type { WindlineCodex } from "./codex.js";
+import type { CodexLoginPrompt, WindlineCodex } from "./codex.js";
 
 export const codexCliDoc: CliDocSpec = {
   title: "Windline Codex",
   command: "windline plugin codex",
   sections: [
     { title: "Account", commands: [
+      { name: "setup", hint: "Check the executable and set up authentication", flags: [
+        { flag: "--json", hint: "Print setup guidance as JSON" },
+      ], tip: "Run in a terminal to configure Codex or sign in to ChatGPT." },
       { name: "status", hint: "Show authentication status", args: "[--json]" },
       { name: "login", hint: "Sign in to ChatGPT", args: "[--device-code]", flags: [
         { flag: "--device-code", hint: "Use a verification code" },
@@ -20,6 +23,7 @@ export const codexCliDoc: CliDocSpec = {
 };
 
 const usage = `Usage
+  windline plugin codex setup [--json]
   windline plugin codex migrate-secrets
   windline plugin codex login [--device-code]
   windline plugin codex logout [--json]
@@ -28,6 +32,13 @@ const usage = `Usage
   windline plugin codex --help`;
 
 function out(cli: PluginCliHost | undefined, text: string): void { if (cli) cli.io.out(text); else console.log(text); }
+
+export function showCodexLoginPrompt(cli: PluginCliHost | undefined, deviceCode: boolean, prompt: CodexLoginPrompt): void {
+  out(cli, deviceCode ? "Open this verification URL:" : "Open this ChatGPT sign-in URL:");
+  out(cli, prompt.url);
+  if (prompt.userCode) out(cli, `Enter code: ${prompt.userCode}`);
+  out(cli, "Waiting for ChatGPT login to finish...");
+}
 function err(cli: PluginCliHost | undefined, text: string): void { if (cli) cli.io.err(text); else console.error(text); }
 function cleanTerminalText(value: string): string { return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim(); }
 function errorText(error: unknown): string { return error instanceof Error && error.message ? cleanTerminalText(error.message) : "Codex command failed."; }
@@ -72,7 +83,12 @@ export async function resolveCodexCliArgs(args: readonly string[], cli?: PluginC
   return selected;
 }
 
-export async function runCodexCli(codex: WindlineCodex, inputArgs: readonly string[], cli?: PluginCliHost): Promise<number> {
+export async function runCodexCli(
+  codex: WindlineCodex,
+  inputArgs: readonly string[],
+  cli?: PluginCliHost,
+  setup?: (args: readonly string[]) => Promise<number>,
+): Promise<number> {
   const topic = cli ? cli.parseHelpTopic(inputArgs, codexCliDoc)
     : inputArgs[0] === "help" ? inputArgs.slice(1)
       : inputArgs.length === 1 && ["--help", "-h"].includes(inputArgs[0]!) ? []
@@ -87,17 +103,13 @@ export async function runCodexCli(codex: WindlineCodex, inputArgs: readonly stri
   }
   const [command, ...rest] = inputArgs;
   if (!command) { out(cli, usage); return 0; }
+  if (command === "setup" && setup) return setup(rest);
 
   if (command === "login") {
     const deviceCode = rest.length === 1 && rest[0] === "--device-code";
     if (rest.length !== 0 && !deviceCode) return usageFailure(cli, "Check the arguments for login.", ["login"]);
     try {
-      await codex.cliLogin(deviceCode, (prompt) => {
-        out(cli, deviceCode ? "Open this verification URL:" : "Open this ChatGPT sign-in URL:");
-        out(cli, prompt.url);
-        if (prompt.userCode) out(cli, `Enter code: ${prompt.userCode}`);
-        out(cli, "Waiting for ChatGPT login to finish...");
-      });
+      await codex.cliLogin(deviceCode, prompt => showCodexLoginPrompt(cli, deviceCode, prompt));
       const text = "ChatGPT login completed.";
       out(cli, cli?.ui.color ? cli.ui.pc.green(text) : text); return 0;
     } catch (error) { return runtimeFailure(cli, error); }

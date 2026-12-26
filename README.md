@@ -27,6 +27,12 @@ The plugin folders must be directories because Core discovers plugins from `plug
 
 ## Configuration and login
 
+Run `windline plugin codex setup` in a terminal. Choose the existing executable, `codex` on `PATH`, or a trusted absolute path. Setup checks the CLI version and can sign in to ChatGPT using the browser or a device code. An existing Windline login is reused. If you already use Codex outside Windline, sign in again with the same account in Windline's isolated profile.
+
+For API access, choose a variable name such as `OPENAI_API_KEY` in the Windline runtime's environment or an existing `secret:<id>:<provider>` reference. Setup saves binary and credential-source changes together after confirmation. With a configured legacy `apiKey`, keep the existing source or remove it explicitly before switching. If setup saves settings for a subscription, run setup again to sign in with those settings.
+
+Use `windline plugin codex status` and `windline plugin codex models` to verify the provider. Run `windline plugin reload codex` if the runtime is running. If you changed a service environment variable, restart the service so it receives the new value. `setup --json` prints guidance for automation. Piped setup prints guidance without prompting. Saving from setup requires a Core version with CLI setup configuration support.
+
 Write this to `$WINDLINE_HOME/config.toml` to enable the native-tool path. Both opt-ins are required for Agent to use native Codex tools. The provider's default sandbox is read-only.
 
 ```sh

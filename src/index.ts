@@ -8,7 +8,8 @@ import type {
 } from "@windline/sdk";
 import { InferencePluginError } from "./errors.js";
 import { WindlineCodex } from "./codex.js";
-import { resolveCodexCliArgs, runCodexCli } from "./cli.js";
+import { codexCliDoc, resolveCodexCliArgs, runCodexCli, showCodexLoginPrompt } from "./cli.js";
+import { runSetup } from "./setup.js";
 import { groups, toolLabels } from "./native.js";
 import { needsNewCodexServer, parseCodexConfig, validateCodexConfig } from "./config.js";
 
@@ -180,7 +181,19 @@ const plugin: PluginDefinition = {
     try { selectedArgs = await resolveCodexCliArgs(args, cli); }
     catch (error) { return cli?.printError(error) ?? 1; }
     if (!selectedArgs) return 0;
-    return withCodex(runtime => runtime.login.cli(selectedArgs!, () => runCodexCli(runtime, selectedArgs!, cli)));
+    const command = selectedArgs;
+    return withCodex(runtime => {
+      const setup = (params: readonly string[]) => runSetup(invocation, params, codexCliDoc, {
+        signedIn: () => runtime.login.use(async () => (await runtime.cliStatus()).signedIn, "status"),
+        async login(deviceCode) {
+          await runtime.login.use(async () => {
+            await runtime.cliLogin(deviceCode, prompt => showCodexLoginPrompt(cli, deviceCode, prompt));
+            return 0;
+          }, "login");
+        },
+      });
+      return runtime.login.cli(command, () => runCodexCli(runtime, command, cli, setup));
+    });
   },
 };
 

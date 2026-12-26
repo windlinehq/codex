@@ -21,7 +21,8 @@
         "type": "string",
         "minLength": 1,
         "title": "Codex executable",
-        "description": "Path or command used to start the Codex CLI."
+        "description": "Path or command used to start the Codex CLI.",
+        "x-windline": { "setup": true }
       },
       "modelProvider": {
         "type": "string",
@@ -41,14 +42,16 @@
         "minLength": 1,
         "writeOnly": true,
         "title": "API key secret reference",
-        "description": "secret@1 reference used for API key authentication."
+        "description": "secret@1 reference used for API key authentication.",
+        "x-windline": { "setup": true }
       },
       "apiKeyEnv": {
         "type": "string",
         "minLength": 1,
         "writeOnly": true,
         "title": "API key environment variable",
-        "description": "Name of an environment variable containing the API key."
+        "description": "Name of an environment variable containing the API key.",
+        "x-windline": { "setup": true }
       },
       "sessionCacheTtlDays": {
         "type": "integer",

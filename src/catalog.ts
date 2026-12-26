@@ -9,7 +9,7 @@ const execute = promisify(execFile);
 
 // Native tool registration depends on the CLI build as well as its model catalog.
 // Only advertise a disabled registry on builds covered by the offline wire test.
-const testedVersion = "codex-cli 0.178.0";
+export const testedVersion = "codex-cli 0.178.0";
 
 const CATALOG_CACHE_MAX = 32;
 const catalogCache = new Map<string, { path: string; models: Set<string> }>();
