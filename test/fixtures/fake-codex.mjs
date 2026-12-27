@@ -406,15 +406,51 @@ async function handle(message) {
     case "turn/start": {
       const turnId = `fixture-turn-${++turnIndex}`;
       const selected = (scenario.turns ?? [])[turnIndex - 1] ?? {};
-      respond(id, {
+      activeTurns.set(params.threadId, { turnId, selected });
+      const reply = () => respond(id, {
         turn: { id: turnId, clientTurnId: null, rootTurnId: null, items: [], status: "inProgress", error: null },
       });
+      if (selected.finishOnSteer) {
+        notification("turn/started", { threadId: params.threadId, turn: { id: turnId, status: "inProgress", items: [] } });
+        if (selected.startResponseDelayMs) {
+          notification("item/reasoning/summaryTextDelta", {
+            threadId: params.threadId, turnId, itemId: `reasoning-${turnId}`, delta: "fixture early progress",
+          });
+          setTimeout(reply, selected.startResponseDelayMs);
+        } else reply();
+        return;
+      }
+      reply();
       if (selected.crash) {
         setTimeout(() => process.exit(17), 5);
         return;
       }
-      activeTurns.set(params.threadId, { turnId, selected });
       if (!selected.hang) setTimeout(() => void emitTurn(params.threadId, turnId, selected), 5);
+      return;
+    }
+    case "turn/steer": {
+      const { threadId, expectedTurnId, input } = params;
+      const active = activeTurns.get(threadId);
+      const text = input?.[0]?.text;
+      if (!active || active.turnId !== expectedTurnId || input?.length !== 1 || input[0].type !== "text" ||
+          typeof text !== "string" || !text.trim()) {
+        respondError(id, { code: -32600, message: "fixture rejected stale or invalid steering input" });
+        return;
+      }
+      const { turnId, selected } = active;
+      const reply = () => selected.steerError
+        ? respondError(id, selected.steerError)
+        : respond(id, { turnId: selected.steerReplyTurnId ?? turnId });
+      if (!selected.completeBeforeSteerReply) reply();
+      if (selected.finishOnSteer) {
+        notification("item/agentMessage/delta", {
+          threadId, turnId, itemId: `message-${turnId}`,
+          delta: selected.steerError ? "fixture original response" : `fixture steered response: ${text}`,
+        });
+        notification("turn/completed", { threadId, turn: completedTurn(threadId, turnId) });
+        activeTurns.delete(threadId);
+      }
+      if (selected.completeBeforeSteerReply) setTimeout(reply, 25);
       return;
     }
     case "turn/interrupt": {

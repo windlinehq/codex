@@ -63,6 +63,13 @@ type RequestValidation = {
   handoffShapeValid: boolean;
 };
 
+type SteerHandler = (text: string) => Promise<void>;
+
+// The pinned SDK predates the optional steering callback.
+type CodexRunOptions = InferenceRunOptions & {
+  registerSteer?: (handler: SteerHandler | undefined) => void;
+};
+
 type TurnState = {
   noteActivity?: () => void;
   threadId: string;
@@ -91,6 +98,8 @@ type TurnState = {
   failed?: boolean;
   accepted: boolean;
   settled: boolean;
+  pendingSteer?: Promise<void>;
+  steerNeedsRebuild?: boolean;
   effortUsed?: ReasoningEffort;
   currentEntryBeforeTurn?: string;
 };
@@ -508,7 +517,7 @@ export class WindlineCodex {
     const methods = {
       getCapabilities: async (call: CallInfo) => this.getCapabilities(call),
       listModels: async (call: CallInfo) => this.listModels(call),
-      run: async (call: CallInfo, req: InferenceRunRequest, opts?: InferenceRunOptions) => this.run(call, req, opts ?? {}),
+      run: async (call: CallInfo, req: InferenceRunRequest, opts?: CodexRunOptions) => this.run(call, req, opts ?? {}),
       compact: async (call: CallInfo, req: InferenceCompactRequest, opts?: InferenceCompactOptions) => this.compact(call, req, opts ?? {}),
     } as InferenceScopeProvider;
     for (const name of this.methodNames) {
@@ -967,7 +976,7 @@ export class WindlineCodex {
     if (!result.allowed) throw new InferencePluginError("permission_denied", `Permission denied: ${permission}.`);
   }
 
-  private async run(call: CallInfo, original: InferenceRunRequest, opts: InferenceRunOptions): Promise<InferenceRunResult> {
+  private async run(call: CallInfo, original: InferenceRunRequest, opts: CodexRunOptions): Promise<InferenceRunResult> {
     const runId = original.runId ?? randomUUID();
     const started = performance.now();
     let finished = false;
@@ -1092,7 +1101,7 @@ export class WindlineCodex {
     runId: string,
     call: CallInfo,
     req: InferenceRunRequest,
-    opts: InferenceRunOptions,
+    opts: CodexRunOptions,
     handoffTokenCap: number,
     validation: RequestValidation,
   ): Promise<InferenceRunResult> {
@@ -1265,8 +1274,14 @@ export class WindlineCodex {
               };
           await this.cache!.set(sessionId, nextRecord);
           writtenRecord = nextRecord;
+          if (opts.registerSteer && turn.status === "inProgress" && typeof turn.id === "string" && turn.id.trim() && !turnState.terminal) {
+            this.registerTurnSteer(rpc, sessionId, turnState, turn.id, opts.registerSteer);
+          }
           const settled = await this.awaitTurn(turnState);
           if (settled.cancelled) await interruptPromise;
+          // Normal completion can arrive just before the steer response. Let the
+          // caller receive an acknowledgement before finishing this run.
+          await turnState.pendingSteer?.catch(() => undefined);
           return await this.resultForTurn(runId, req, turnState, settled.turn, call, false, outputValidator, writtenRecord);
         } catch (error) {
           if (opts.signal?.aborted || turnWasCancelled(turnState)) {
@@ -1291,6 +1306,71 @@ export class WindlineCodex {
       if (opts.signal?.aborted || mapped.code === "cancelled") return { reason: "cancelled", text: "" };
       return { reason: "error", text: "", error: mapped };
     }
+  }
+
+  private registerTurnSteer(
+    rpc: CodexAppServer,
+    sessionId: string,
+    state: TurnState,
+    expectedTurnId: string,
+    registerSteer: NonNullable<CodexRunOptions["registerSteer"]>,
+  ): void {
+    const controller = new AbortController();
+    const signal = state.opts.signal ? AbortSignal.any([state.opts.signal, controller.signal]) : controller.signal;
+    const publish = (handler?: SteerHandler) => {
+      try { registerSteer(handler); } catch { /* A consumer callback must not break the turn. */ }
+    };
+    const requireActive = () => {
+      throwIfAborted(signal);
+      if (state.terminal || state.turnId !== expectedTurnId || this.activeTurns.get(state.threadId) !== state) {
+        throw new InferencePluginError("invalid_request", "This Codex turn is no longer available for steering.");
+      }
+    };
+    state.controller.signal.addEventListener("abort", () => {
+      if (state.terminal !== "completed") controller.abort();
+      publish();
+    }, { once: true });
+    publish(async (text) => {
+      requireActive();
+      if (typeof text !== "string" || !text.trim()) {
+        throw new InferencePluginError("invalid_request", "Codex steering requires non-blank text.");
+      }
+      if (state.pendingSteer) {
+        throw new InferencePluginError("invalid_request", "A Codex steer is already pending for this turn.");
+      }
+      const wasUntracked = state.steerNeedsRebuild;
+      const request = (async () => {
+        // The handoff snapshot does not identify the caller's future transcript
+        // entry. Retire the cache before Codex can record a steer on the thread.
+        if (!wasUntracked) {
+          await this.cache!.delete(sessionId).catch(() => {
+            throw new InferencePluginError("provider_error", "Could not retire the Codex session cache before steering.");
+          });
+        }
+        requireActive();
+        state.steerNeedsRebuild = true;
+        try {
+          const response = await rpc.request<unknown>("turn/steer", {
+            threadId: state.threadId,
+            expectedTurnId,
+            input: [{ type: "text", text, text_elements: [] }],
+          }, { signal });
+          if (!isObject(response) || response.turnId !== expectedTurnId) {
+            throw new InferencePluginError("provider_error", "Codex did not acknowledge steering for the expected turn.");
+          }
+        } catch (error) {
+          if (error instanceof InferencePluginError &&
+              (error.inferenceError.providerCode === "-32600" || error.inferenceError.providerCode === "-32601")) {
+            // Invalid request and method not found are definite app-server rejections.
+            state.steerNeedsRebuild = wasUntracked;
+          }
+          throw error;
+        }
+      })();
+      state.pendingSteer = request;
+      try { await request; }
+      finally { state.pendingSteer = undefined; }
+    });
   }
 
   private threadStartParams(req: InferenceRunRequest, tools: InferenceToolSpec[], ephemeral: boolean): Record<string, unknown> {
@@ -1601,7 +1681,7 @@ export class WindlineCodex {
       const sessionId = req.handoff.sessionId;
       const record = preloadedRecord ?? await this.cache!.get(sessionId);
       if (record) {
-        if (result.reason === "stop") {
+        if (result.reason === "stop" && !state.steerNeedsRebuild) {
           const currentEntries = req.handoff.entries;
           const reports = [...record.compactions, ...state.compactions];
           const served = record.served.includes(runId) ? record.served : [...record.served, runId];

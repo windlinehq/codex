@@ -121,6 +121,12 @@ The browser login command prints the ChatGPT authorization URL and waits for the
 
 Headless setups can provide `apiKey`, name an environment variable with `apiKeyEnv`, or configure a `secret@1` provider and `apiKeySecret`. Windline resolves the key only when the app-server is first needed and sends it through `account/login/start` using Codex's ephemeral credential store. It does not put the key in the child process environment or Codex config file. `status` identifies this as configuration-managed auth, and `logout` reports that a configured key can be applied again on later provider use. Remove the API key setting to use ChatGPT OAuth as the provider's auth source.
 
+## Mid-turn steering
+
+For session handoffs, inference callers can supply `registerSteer` in the run options. Codex registers a handler after app-server confirms the active turn and clears it when the turn ends or is cancelled. The handler submits non-blank text to that same turn and resolves after app-server acknowledges its turn ID. A rejected submission leaves the active turn in progress if Codex is still running it. One-shot calls do not register steering.
+
+The caller adds acknowledged text to the canonical transcript. After an acknowledged steer or an uncertain response, the next inference turn rebuilds history from the handoff to avoid importing the same steer twice. A definite app-server rejection allows normal thread reuse.
+
 ## Windline secret storage
 
 New file-based logins use Windline secrets when available. The native CLI still needs `sessions/codex-home/auth.json` under the plugin data directory during use. Windline restores it with mode 0600 for the operation, saves any refreshed credentials and removes the working copy after the last concurrent call. A crash or failed save can leave the private file behind. Check the file before retrying migration, which imports the local copy if it differs. Native OS keychain entries remain with the CLI.
