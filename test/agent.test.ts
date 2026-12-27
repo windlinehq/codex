@@ -82,6 +82,37 @@ async function expectNoProviderTurn(harness: AgentHarness): Promise<void> {
 }
 
 describe("windline-agent to windline-codex path", () => {
+  it("records steering before an answer that arrives ahead of its acknowledgement", async () => {
+    const harness = await start({
+      scenario: { turns: [{ finishOnSteer: true, completeBeforeSteerReply: true }] },
+      agentConfig: { allowUnmediatedNativeTools: true },
+      codexConfig: { allowNativeTools: true },
+    });
+    const { delegation } = provision(harness, { ownerNative: true, agentNative: true });
+    const project = await harness.callAgent("createProject", {
+      name: "Steering", workspaceDir: harness.home, delegation,
+    });
+    const session = await harness.callAgent("createSession", {
+      projectId: project.id, model: { provider: "windline-codex", model: "gpt-5.2" }, delegation,
+    });
+    const { runId } = await harness.callAgent("sendMessage", {
+      sessionId: session.id, parts: [{ type: "text", text: "start" }], delegation,
+    });
+    await waitFor(() => harness.callAgent("getSessionState", session.id, { delegation }),
+      state => state.activeRunId === runId && state.canSteer);
+    const { messageId } = await harness.callAgent("steerRun", session.id, runId, { text: "adjust", delegation });
+    await waitFor(() => harness.callAgent("getRun", runId, { delegation }), run => run.status === "completed");
+    const messages = await harness.callAgent("getSessionMessages", session.id, { delegation });
+    expect(messages).toMatchObject([
+      { role: "user", runId },
+      { role: "user", runId, id: messageId, steer: true },
+      { role: "assistant", runId, parts: [{ type: "text", text: "fixture steered response: adjust" }] },
+    ]);
+    expect(await harness.requests("turn/start")).toHaveLength(1);
+    expect(await harness.requests("turn/steer")).toHaveLength(1);
+    expect(await harness.requests("turn/interrupt")).toHaveLength(0);
+  });
+
   it("routes a native command approval through AgentInteraction and accepts it for one turn", async () => {
     const harness = await start({
       scenario: {
