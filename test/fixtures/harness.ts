@@ -46,7 +46,7 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
-async function installPlugin(home: string, name: string, sourceRepo: string, includeNodeModules: boolean): Promise<void> {
+export async function installPlugin(home: string, name: string, sourceRepo: string, includeNodeModules: boolean): Promise<void> {
   const destination = join(home, "plugins", name);
   await mkdir(destination, { recursive: true });
   await cp(join(sourceRepo, "windline.json"), join(destination, "windline.json"));

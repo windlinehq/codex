@@ -1,8 +1,9 @@
-import { access, chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { callScope } from "./probe-state.js";
+import { installPlugin } from "./harness.js";
 
 const repoRoot = resolve(import.meta.dir, "../..");
 const agentRepo = resolve(repoRoot, "../agent");
@@ -48,17 +49,6 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `"'"'"'`)}'`;
 }
 
-async function installPlugin(home: string, name: string, sourceRepo: string): Promise<void> {
-  const destination = join(home, "plugins", name);
-  await mkdir(destination, { recursive: true });
-  await cp(join(sourceRepo, "windline.json"), join(destination, "windline.json"));
-  await cp(join(sourceRepo, "src"), join(destination, "src"), { recursive: true });
-  const configuredModules = join(sourceRepo, "node_modules");
-  const fallbackModules = resolve(sourceRepo, "../core/node_modules");
-  const dependencyModules = await access(configuredModules).then(() => configuredModules, () => fallbackModules);
-  await symlink(dependencyModules, join(destination, "node_modules"), "dir");
-}
-
 function tomlString(value: string): string {
   return JSON.stringify(value);
 }
@@ -76,8 +66,8 @@ export async function createAgentHarness(options: {
   const logPath = join(root, "app-server.jsonl");
   const fakeCli = join(root, "fake-codex");
   await mkdir(pluginHome, { recursive: true });
-  await installPlugin(home, "windline-codex", codexRepo);
-  await installPlugin(home, "windline-agent", agentRepo);
+  await installPlugin(home, "windline-codex", codexRepo, true);
+  await installPlugin(home, "windline-agent", agentRepo, true);
 
   await writeFile(scenarioPath, JSON.stringify(options.scenario ?? {}));
   await writeFile(logPath, "");

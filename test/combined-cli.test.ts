@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { access, chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startCore } from "@windline/core";
+import { installPlugin } from "./fixtures/harness.js";
 
 type ProcessResult = { code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string };
 type RpcLog = { direction: string; message: Record<string, any> };
@@ -26,34 +27,12 @@ const agentServiceGrants = [
   "inference.native_tools.use",
 ];
 
-const cliOwnerGrants = [
-  "agent.projects.read",
-  "agent.projects.write",
-  "agent.sessions.create",
-  "agent.sessions.*",
-  "inference.models.read",
-  "inference.run",
-  "inference.providers.windline-codex.run",
-  "inference.native_tools.use",
-];
-
 afterEach(async () => {
   for (const root of temporaryRoots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
-
-async function installPlugin(home: string, name: string, sourceRepo: string): Promise<void> {
-  const destination = join(home, "plugins", name);
-  await mkdir(destination, { recursive: true });
-  await cp(join(sourceRepo, "windline.json"), join(destination, "windline.json"));
-  await cp(join(sourceRepo, "src"), join(destination, "src"), { recursive: true });
-  const sourceModules = join(sourceRepo, "node_modules");
-  const fallbackModules = resolve(sourceRepo, "../core/node_modules");
-  const modules = await access(sourceModules).then(() => sourceModules, () => fallbackModules);
-  await symlink(modules, join(destination, "node_modules"), "dir");
 }
 
 async function createCombinedHome(): Promise<{ root: string; home: string; workspace: string; scenarioPath: string; logPath: string }> {
@@ -65,8 +44,8 @@ async function createCombinedHome(): Promise<{ root: string; home: string; works
   const logPath = join(root, "codex-app-server.jsonl");
   const fakeCli = join(root, "fake-codex");
   await mkdir(workspace, { recursive: true });
-  await installPlugin(home, "windline-codex", repoRoot);
-  await installPlugin(home, "windline-agent", agentRepo);
+  await installPlugin(home, "windline-codex", repoRoot, true);
+  await installPlugin(home, "windline-agent", agentRepo, true);
   await writeFile(scenarioPath, JSON.stringify({ turns: [{ textDeltas: ["first fixture reply"] }] }));
   await writeFile(logPath, "");
   await writeFile(fakeCli, [
@@ -94,7 +73,7 @@ async function createCombinedHome(): Promise<{ root: string; home: string; works
       core.permissions.grantUserPermission(service.id, permission);
       expect(core.permissions.check({ permission, principal: "plugin:windline-agent" }).allowed).toBe(true);
     }
-    for (const permission of cliOwnerGrants) {
+    for (const permission of agentServiceGrants) {
       core.permissions.grantUserPermission("root", permission);
       expect(core.permissions.check({ permission, userId: "root" }).allowed).toBe(true);
     }
