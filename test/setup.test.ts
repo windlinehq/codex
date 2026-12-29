@@ -10,7 +10,7 @@ const name = "windline-codex";
 const configWithEnv = 'apiKeyEnv = "FIXTURE_ORIGINAL_ENV"';
 const secretRef = "secret:fixture-api-key:fixture-vault";
 
-async function fixture(home: string, auth = "", signedIn = false) {
+async function fixture(home: string, auth = "", signedIn = false, version = "0.178.0") {
   const dir = join(home, "plugins", name);
   await mkdir(dir, { recursive: true });
   await cp(join(import.meta.dir, "../windline.json"), join(dir, "windline.json"));
@@ -27,7 +27,11 @@ async function fixture(home: string, auth = "", signedIn = false) {
   const script = `#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo version >> "${log}"
-  echo "codex-cli 0.178.0"
+  echo "codex-cli ${version}"
+  exit 0
+elif [ "$*" = "debug models --bundled" ]; then
+  echo catalog >> "${log}"
+  echo '{"models":[{"slug":"fixture"}]}'
   exit 0
 fi
 export WINDLINE_CODEX_SCENARIO="${scenario}" WINDLINE_CODEX_LOG="${log}"
@@ -82,6 +86,23 @@ it("advertises setup and prints guidance without probing binaries or prompting",
   expect(piped.output).toContain("in a terminal");
   expect(await readFile(files.log, "utf8")).toBe("");
   expect(json.output + piped.output).not.toContain("FIXTURE_ORIGINAL_ENV");
+});
+
+it("checks the exact verified CLI builds during Windline-only setup", async () => {
+  for (const version of ["0.178.0", "0.180.0", "0.179.0"]) {
+    await using temp = await mkdtempDisposable(join(tmpdir(), "windline-codex-setup-"));
+    const files = await fixture(temp.path, "userDisableCodexTools = true", false, version);
+    const result = await invoke(temp.path, ["setup"], ["keep", "keep"]);
+    if (version === "0.179.0") {
+      expect(await readFile(files.log, "utf8")).not.toContain("catalog");
+      expect(result.code).toBe(1);
+      expect(result.output).toContain("codex-cli 0.178.0 or codex-cli 0.180.0");
+    } else {
+      expect(await readFile(files.log, "utf8")).toContain("catalog");
+      expect(result.code).toBe(0);
+      expect(result.output).toContain(`Checked Codex CLI ${version}.`);
+    }
+  }
 });
 
 it("declines a combined change by default, then saves the binary and credential source together", async () => {
