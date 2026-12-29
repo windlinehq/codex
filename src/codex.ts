@@ -288,15 +288,6 @@ function safeHttpsUrl(value: unknown): string | undefined {
   }
 }
 
-function textFromContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.flatMap((part) => {
-    if (!isObject(part)) return [];
-    return typeof part.text === "string" ? [part.text] : [];
-  }).join("");
-}
-
 function displayValue(value: unknown): string {
   const safe = safeDecisionValue(value);
   return typeof safe === "string" ? safe : stable(safe);
@@ -438,7 +429,6 @@ export class WindlineCodex {
   private readonly loginWaiters = new Map<string, (completion: LoginCompletion) => void>();
   private readonly loginCompletions = new Map<string, LoginCompletion>();
   private cliLoginInProgress = false;
-  private readonly methodNames = new Set(["getCapabilities", "listModels", "run", "compact"]);
 
   static async open(context: PluginContext, config: CodexConfig = parseCodexConfig(context.config.get())): Promise<WindlineCodex> {
     const plugin = new WindlineCodex();
@@ -519,10 +509,7 @@ export class WindlineCodex {
       listModels: async (call: CallInfo) => this.listModels(call),
       run: async (call: CallInfo, req: InferenceRunRequest, opts?: CodexRunOptions) => this.run(call, req, opts ?? {}),
       compact: async (call: CallInfo, req: InferenceCompactRequest, opts?: InferenceCompactOptions) => this.compact(call, req, opts ?? {}),
-    } as InferenceScopeProvider;
-    for (const name of this.methodNames) {
-      if (typeof (methods as unknown as Record<string, unknown>)[name] !== "function") throw new Error(`Missing inference method: ${name}`);
-    }
+    } satisfies InferenceScopeProvider;
     this.cachedScope = methods;
     return methods;
   }
