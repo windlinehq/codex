@@ -9,7 +9,7 @@ const execute = promisify(execFile);
 
 // Native tool registration depends on the CLI build as well as its model catalog.
 // Only advertise a disabled registry on builds covered by the offline wire test.
-export const testedVersion = "codex-cli 0.178.0";
+export const testedVersions: readonly string[] = ["codex-cli 0.178.0", "codex-cli 0.180.0"];
 
 const CATALOG_CACHE_MAX = 32;
 const catalogCache = new Map<string, { path: string; models: Set<string> }>();
@@ -74,8 +74,8 @@ export async function prepareToolFreeCatalog(binary: string, codexHome: string, 
       maxBuffer: 16 * 1024 * 1024,
     };
     const version = await execute(binary, ["--version"], options);
-    if (version.stdout.trim() !== testedVersion) {
-      throw new InferencePluginError("provider_unavailable", `disableCodexTools requires ${testedVersion}. This CLI build has not been verified.`);
+    if (!testedVersions.includes(version.stdout.trim())) {
+      throw new InferencePluginError("provider_unavailable", `disableCodexTools requires ${testedVersions.join(" or ")}. This CLI build has not been verified.`);
     }
     const { stdout } = await execute(binary, ["debug", "models", "--bundled"], options);
     const catalog = JSON.parse(stdout);
