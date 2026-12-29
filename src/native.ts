@@ -128,9 +128,6 @@ export function nativeToolResult(item: Record<string, unknown>): InferenceToolRe
     case "mcpToolCall":
       appendMcpResult(content, item, result);
       break;
-    case "dynamicToolCall":
-      appendDynamicToolResult(content, item);
-      break;
     default:
       appendGenericResult(content, item, result);
   }
@@ -230,23 +227,6 @@ function appendMcpContentPart(content: InferenceToolResult["content"], value: un
     return;
   }
   content.push({ type: "text", text: stringify(value) });
-}
-
-function appendDynamicToolResult(content: InferenceToolResult["content"], item: Record<string, unknown>): void {
-  if (Array.isArray(item.contentItems)) {
-    for (const part of item.contentItems) {
-      if (!isObject(part)) continue;
-      if (part.type === "inputText" && typeof part.text === "string") {
-        content.push({ type: "text", text: part.text });
-      } else if (part.type === "inputImage" && typeof part.imageUrl === "string") {
-        content.push({ type: "text", text: `Image result: ${part.imageUrl}` });
-      } else {
-        content.push({ type: "text", text: stringify(part) });
-      }
-    }
-  }
-  if (item.success === false) appendErrorMessage(content, item.error ?? "Dynamic tool call failed.");
-  if (typeof item.status === "string") content.push({ type: "text", text: `Status: ${item.status}` });
 }
 
 function appendGenericResult(
