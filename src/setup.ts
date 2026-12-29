@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { CliDocSpec, ConfigPatch, ConfigValue, PluginRunInvocation } from "@windline/sdk";
-import { testedVersion } from "./catalog.js";
+import { testedVersions } from "./catalog.js";
 import { InferencePluginError } from "./errors.js";
 
 type SetupInvocation = PluginRunInvocation & {
@@ -58,7 +58,7 @@ async function checkBinary(binary: string, cwd: string, toolsOnly: boolean): Pro
       killSignal: "SIGKILL",
     });
     const reported = stdout.trim();
-    if (toolsOnly && reported !== testedVersion) return undefined;
+    if (toolsOnly && !testedVersions.includes(reported)) return undefined;
     return /^codex-cli (\d{1,4}\.\d{1,4}\.\d{1,4})(?:-[a-z0-9.-]+)?$/i.exec(reported)?.[1];
   } catch {
     return undefined;
@@ -169,7 +169,7 @@ export async function runSetup(
     const version = await checkBinary(typeof binary === "string" ? binary : "codex", context.dataDir, toolsOnly);
     if (!version) {
       io.err(toolsOnly
-        ? `Windline tools-only mode requires ${testedVersion}. Rerun setup with that executable on PATH or with its absolute path.`
+        ? `Windline tools-only mode requires ${testedVersions.join(" or ")}. Rerun setup with a supported executable on PATH or with its absolute path.`
         : "Could not check the Codex CLI. Install codex, add it to PATH or rerun setup with its absolute path.");
       return 1;
     }
