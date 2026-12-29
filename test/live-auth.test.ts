@@ -6,6 +6,7 @@ import { delimiter, join, basename } from "node:path";
 import { expect, it } from "bun:test";
 import type { PluginContext } from "@windline/sdk";
 import { WindlineCodex } from "../src/codex.js";
+import { close, listen } from "./fixtures/local-server.js";
 
 const DUMMY_API_KEY = "windline-offline-fixture-key-never-log";
 const cliPath = process.env.WINDLINE_CODEX_CLI ?? process.env.PATH?.split(delimiter)
@@ -13,26 +14,6 @@ const cliPath = process.env.WINDLINE_CODEX_CLI ?? process.env.PATH?.split(delimi
   .find((candidate) => existsSync(candidate)) ?? "";
 
 type RpcRecord = Record<string, unknown> & { direction: string; method?: string };
-
-async function listen(server: ReturnType<typeof createServer>): Promise<string> {
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Local Responses API did not bind a TCP port.");
-  return `http://127.0.0.1:${address.port}`;
-}
-
-async function close(server: ReturnType<typeof createServer>): Promise<void> {
-  if (!server.listening) return;
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve());
-  });
-}
 
 function wrapperSource(options: { cliPath: string; tracePath: string; apiUrl: string }): string {
   const configOverrides = [

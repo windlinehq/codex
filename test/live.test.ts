@@ -7,6 +7,7 @@ import { expect, it } from "bun:test";
 import { configPermissions, type ConfigDescription } from "@windline/sdk";
 import { callConfig, callScope } from "./fixtures/probe-state.js";
 import { createHarness, entry, handoff, type TestHarness } from "./fixtures/harness.js";
+import { close, listen } from "./fixtures/local-server.js";
 
 const cliPath = process.env.WINDLINE_CODEX_CLI ?? process.env.PATH?.split(delimiter)
   .map((directory) => join(directory, process.platform === "win32" ? "codex.exe" : "codex"))
@@ -60,26 +61,6 @@ function additionalToolNames(value: unknown, namespace = "", found: string[] = [
     }
   }
   return found;
-}
-
-async function listen(server: ReturnType<typeof createServer>): Promise<string> {
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Local Responses API did not bind a TCP port.");
-  return `http://127.0.0.1:${address.port}`;
-}
-
-async function close(server: ReturnType<typeof createServer>): Promise<void> {
-  if (!server.listening) return;
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => error ? reject(error) : resolve());
-  });
 }
 
 async function makeCodexWrapper(options: {
@@ -274,6 +255,13 @@ liveTest("drives the plugin through the installed app-server and local Responses
       },
     };
     const toolCalls: Array<Record<string, unknown>> = [];
+    const toolProvider = {
+      list: () => [specification],
+      async call(callId: string, name: string, input: unknown) {
+        toolCalls.push({ callId, name, input });
+        return { content: [{ type: "text", text: "fixture result" }] };
+      },
+    };
     const firstInput = entry("live-user-1", 1, "user", [{ type: "text", text: "Look up windline." }]);
     const moved = await mkdtemp(join(root, "moved-"));
     const firstRun = await harness.call("run", {
@@ -283,13 +271,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
       model: modelId,
       handoff: handoff("live-session", [firstInput], "live-user-1", { tools: [specification] }),
     }, {
-      tools: {
-        list: () => [specification],
-        async call(callId: string, name: string, input: unknown) {
-          toolCalls.push({ callId, name, input });
-          return { content: [{ type: "text", text: "fixture result" }] };
-        },
-      },
+      tools: toolProvider,
     });
     expect(firstRun).toMatchObject({ reason: "stop", text: "OFFLINE_OK" });
 
@@ -304,13 +286,7 @@ liveTest("drives the plugin through the installed app-server and local Responses
       model: modelId,
       handoff: handoff("live-session", [firstInput, firstAssistant, secondInput], "live-user-2", { tools: [specification] }),
     }, {
-      tools: {
-        list: () => [specification],
-        async call(callId: string, name: string, input: unknown) {
-          toolCalls.push({ callId, name, input });
-          return { content: [{ type: "text", text: "fixture result" }] };
-        },
-      },
+      tools: toolProvider,
     });
     expect(secondRun).toMatchObject({ reason: "stop", text: "OFFLINE_RESUME_OK" });
 
