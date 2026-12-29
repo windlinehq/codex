@@ -6,7 +6,6 @@ import type {
   PluginDefinition,
   PluginRunInvocation,
 } from "@windline/sdk";
-import { InferencePluginError } from "./errors.js";
 import { WindlineCodex } from "./codex.js";
 import { codexCliDoc, resolveCodexCliArgs, runCodexCli, showCodexLoginPrompt } from "./cli.js";
 import { runSetup } from "./setup.js";
