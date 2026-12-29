@@ -258,7 +258,7 @@ export async function turnInputInternal(
   return result;
 }
 
-function isImportableEntry(entry: HandoffEntry): boolean {
+export function isImportableEntry(entry: HandoffEntry): boolean {
   for (const part of entry.parts) {
     if (part.type === "compaction") return typeof part.summary === "string" && part.summary.length > 0;
   }

@@ -3,6 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { CompactionReport, ContextHandoff, HandoffEntry, TokenUsage } from "@windline/sdk";
+import { isImportableEntry } from "./handoff.js";
 
 const CODEX_PROVIDER = "windline-codex";
 const DEFAULT_TTL_DAYS = 30;
@@ -316,13 +317,6 @@ function matchingOwnCompaction(record: SessionRecord, entry: HandoffEntry): bool
     part.provider === CODEX_PROVIDER && record.compactions.some((report) => report.owner === "harness" &&
       report.provider === CODEX_PROVIDER && report.coversThroughMessageId === part.coversThroughMessageId &&
       (report.summary ?? null) === (part.summary ?? null)));
-}
-
-function isImportableEntry(entry: HandoffEntry): boolean {
-  for (const part of entry.parts) {
-    if (part.type === "compaction") return typeof part.summary === "string" && part.summary.length > 0;
-  }
-  return true;
 }
 
 function isHandoffShape(value: unknown): value is ContextHandoff {
