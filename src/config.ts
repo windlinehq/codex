@@ -1,4 +1,4 @@
-import type { ConfigRecord, ConfigValue } from "@windline/sdk";
+import type { ConfigRecord } from "@windline/sdk";
 import { disabledToolGroups, groups } from "./native.js";
 
 export type CodexConfig = {
@@ -75,10 +75,6 @@ function optionalStringArray(values: ConfigRecord, field: string): readonly stri
   return value as readonly string[];
 }
 
-function optionalConfigValue(values: ConfigRecord, field: string): ConfigValue | undefined {
-  return values[field];
-}
-
 export function parseCodexConfig(values: ConfigRecord): CodexConfig {
   if (typeof values !== "object" || values === null || Array.isArray(values)) {
     throw new Error("Invalid Codex configuration.");
@@ -87,7 +83,7 @@ export function parseCodexConfig(values: ConfigRecord): CodexConfig {
     if (!CONFIG_FIELDS.has(field)) return fail(field);
   }
 
-  const nativeSandboxValue = optionalConfigValue(values, "nativeSandbox");
+  const nativeSandboxValue = values.nativeSandbox;
   if (nativeSandboxValue !== undefined && nativeSandboxValue !== "read-only" && nativeSandboxValue !== "workspace-write") {
     return fail("nativeSandbox");
   }
