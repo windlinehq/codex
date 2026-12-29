@@ -106,6 +106,24 @@ function thread(id, modelId = "gpt-5.2") {
   };
 }
 
+function threadResponse(threadId, params) {
+  const modelId = params.model ?? "gpt-5.2";
+  return {
+    thread: thread(threadId, modelId),
+    model: modelId,
+    modelProvider: "openai",
+    serviceTier: null,
+    disabledPluginIds: [],
+    cwd: params.cwd ?? process.cwd(),
+    runtimeWorkspaceRoots: [],
+    instructionSources: [],
+    approvalPolicy: params.approvalPolicy ?? "untrusted",
+    approvalsReviewer: "user",
+    sandbox: { type: "readOnly" },
+    activePermissionProfile: null,
+  };
+}
+
 function completedTurn(threadId, turnId, status = "completed", error = null) {
   return {
     id: turnId,
@@ -310,38 +328,12 @@ async function handle(message) {
     }
     case "thread/start": {
       const threadId = scenario.threadId ?? `fixture-thread-${++threadIndex}`;
-      respond(id, {
-        thread: thread(threadId, params.model ?? "gpt-5.2"),
-        model: params.model ?? "gpt-5.2",
-        modelProvider: "openai",
-        serviceTier: null,
-        disabledPluginIds: [],
-        cwd: params.cwd ?? process.cwd(),
-        runtimeWorkspaceRoots: [],
-        instructionSources: [],
-        approvalPolicy: params.approvalPolicy ?? "untrusted",
-        approvalsReviewer: "user",
-        sandbox: { type: "readOnly" },
-        activePermissionProfile: null,
-      });
+      respond(id, threadResponse(threadId, params));
       return;
     }
     case "thread/resume": {
       const threadId = params.threadId;
-      respond(id, {
-        thread: thread(threadId, params.model ?? "gpt-5.2"),
-        model: params.model ?? "gpt-5.2",
-        modelProvider: "openai",
-        serviceTier: null,
-        disabledPluginIds: [],
-        cwd: params.cwd ?? process.cwd(),
-        runtimeWorkspaceRoots: [],
-        instructionSources: [],
-        approvalPolicy: params.approvalPolicy ?? "untrusted",
-        approvalsReviewer: "user",
-        sandbox: { type: "readOnly" },
-        activePermissionProfile: null,
-      });
+      respond(id, threadResponse(threadId, params));
       return;
     }
     case "thread/inject_items":
